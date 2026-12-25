@@ -1,0 +1,93 @@
+import { useState } from "react";
+import { runOp } from "../transport/client";
+
+interface Hole {
+  face_index: number;
+  kind: "through" | "blind" | "candidate";
+  diameter_mm: number;
+  axial_span_mm: number;
+  depth_mm?: number;
+  reason?: string;
+}
+interface HolePage {
+  revision: string;
+  face_count: number;
+  inner_cylinder_faces: number;
+  outer_cylinder_faces: number;
+  offset: number;
+  next_offset: number | null;
+  items: Hole[];
+  error?: string;
+}
+const fmt = new Intl.NumberFormat("ru-RU", { maximumSignificantDigits: 6 });
+const kinds = { through: "Сквозное отверстие", blind: "Глухое отверстие", candidate: "Внутренний цилиндр — уточнить" };
+const reasons: Record<string, string> = {
+  partial_cylinder: "Неполная цилиндрическая поверхность",
+  complex_boundary: "Сложные границы или соседние поверхности",
+  ambiguous_end: "Не подтверждены выходы или дно",
+  axis_check_failed: "Не удалось проверить ось",
+  check_failed: "Ошибка геометрической проверки",
+  large_tolerance: "Недостаточная точность геометрии",
+};
+
+export function StepHoles({ project, model, revision, faceCount, selected, pick }: {
+  project: string; model: string; revision: string; faceCount: number;
+  selected: number[]; pick: (id: number) => void;
+}) {
+  const [page, setPage] = useState<HolePage>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function load(offset = 0) {
+    setBusy(true);
+    setError("");
+    try {
+      const { result } = await runOp<HolePage>("step_holes", { project, model, offset, revision });
+      if (result.error) throw new Error(result.error);
+      if (result.revision !== revision || result.face_count !== faceCount ||
+        result.items.some(item => !Number.isInteger(item.face_index) ||
+          item.face_index < 0 || item.face_index >= faceCount)) {
+        throw new Error("Геометрия изменилась. Откройте измерения заново.");
+      }
+      setPage(result);
+    } catch (e) {
+      setError(String(e));
+      setPage(undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section className="cad-face" aria-label="Распознавание отверстий">
+    {!page && <button disabled={busy} onClick={() => void load()}>
+      {busy ? "Анализирую…" : "Распознать отверстия"}
+    </button>}
+    {error && <div className="alert" role="alert">{error}</div>}
+    {page && <>
+      <strong>Отверстия STEP</strong>
+      <span>Внутренних цилиндрических граней · {page.inner_cylinder_faces}</span>
+      <span className="sub">Сложные отверстия могут быть пропущены. Назначение элемента неизвестно.</span>
+      {!page.items.length && <span>Внутренние цилиндры не найдены.</span>}
+      <div style={{ display: "grid", gap: 4, maxHeight: 240, overflowY: "auto" }}>
+        {page.items.map(item => <button key={item.face_index} disabled={busy}
+          aria-pressed={selected.includes(item.face_index)} onClick={() => pick(item.face_index)}
+          style={{ whiteSpace: "normal", height: "auto", textAlign: "left", overflowWrap: "anywhere",
+            borderColor: selected.includes(item.face_index) ? "var(--accent)" : undefined }}>
+          {kinds[item.kind]} Ø{fmt.format(item.diameter_mm)} мм · грань №{item.face_index + 1}
+          {item.depth_mm != null && <> · глубина {fmt.format(item.depth_mm)} мм</>}
+          {item.depth_mm == null && <> · осевой размер {fmt.format(item.axial_span_mm)} мм</>}
+          {item.reason && <span className="sub" style={{ display: "block" }}>{reasons[item.reason] ?? "Требуется проверка"}</span>}
+        </button>)}
+      </div>
+      {(page.offset > 0 || page.next_offset != null) && <div className="row">
+        <button disabled={busy || page.offset === 0} onClick={() => void load(Math.max(0, page.offset - 50))}>
+          Назад
+        </button>
+        <span>{page.offset + 1}–{page.offset + page.items.length}</span>
+        <button disabled={busy || page.next_offset == null} onClick={() => void load(page.next_offset!)}>
+          Далее
+        </button>
+      </div>}
+      {busy && <span>Анализирую…</span>}
+    </>}
+  </section>;
+}

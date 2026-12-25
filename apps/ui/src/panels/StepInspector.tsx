@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { StepHoles } from "./StepHoles";
 import { useDoc } from "../store/doc";
 import { runOp } from "../transport/client";
 import { endpoint } from "../transport/endpoint";
@@ -126,6 +127,9 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
         {problem ? <div className="alert">{problem}</div> : !data ? "Читаю STEP…" : <>
           <span>Граней · {data.faces.length}</span>
           <p>Поверните деталь мышью. Колесо меняет масштаб. Выберите одну грань для размеров или две для расстояния.</p>
+          {!peer && revision && <StepHoles key={revision} project={project} model={model}
+            revision={revision} faceCount={data.faces.length} selected={ids}
+            pick={(id) => { setIds([id]); setPair(undefined); setFailure(""); }} />}
           {ids.map((n) => <FaceCard key={n} face={data.faces[n]} id={n}
             label={peer ? (data.faces[n].owner ? peer : model) : undefined} />)}
           {failure && <div className="alert">{failure}</div>}

@@ -753,6 +753,42 @@ async def step_assembly_check(
     return _guard(run)
 
 
+@op("step_holes", cli_name="step-holes", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Распознать отверстия STEP",
+    summary="Геометрия простых сквозных и глухих отверстий исходного STEP, "
+            "а также неоднозначные внутренние цилиндры. Размеры в мм, "
+            "индексы граней с нуля, назначение не определяется. Результат постраничный.")
+async def step_holes(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    offset: Annotated[int, Arg(help="пропустить столько внутренних цилиндрических граней")] = 0,
+    limit: Annotated[int, Arg(help="максимум граней в ответе, от 1 до 100")] = 50,
+    revision: Annotated[str, Arg(help="версия тела из предыдущего ответа при продолжении анализа")] = "",
+) -> dict[str, Any]:
+    from engenio.io.step_holes import find_holes
+    from engenio.io.step_review import review_bodies
+
+    def run():
+        _, _, _, source, digest, index = _step_source(project, model)
+        version = f"{digest}:{index}"
+        if revision and revision != version:
+            raise ValueError("Модель изменилась. Начните анализ заново.")
+        bodies = review_bodies(source, digest)
+        if type(index) is not int or not 0 <= index < len(bodies):
+            raise ValueError("Компонент не найден в STEP.")
+        result = find_holes(bodies[index], offset, limit)
+        found = sum(row["kind"] != "candidate" for row in result["items"])
+        candidates = len(result["items"]) - found
+        return dict(result, model=model, revision=version, scope="original_step_body",
+                    report=(f"{model}: простых отверстий на странице {found}, "
+                            f"неоднозначных цилиндров {candidates}. "
+                            f"Всего внутренних цилиндрических граней {result['inner_cylinder_faces']}. "
+                            "Анализ исходной геометрии, не полный перечень отверстий."))
+
+    return _guard(run)
+
+
 @op("step_inspect", cli=False, mcp=False, group="чужие модели",
     isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Измерить грани STEP",
