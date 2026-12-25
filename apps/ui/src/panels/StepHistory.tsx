@@ -2,11 +2,12 @@ import { useState } from "react";
 import { useDoc } from "../store/doc";
 import { runOp } from "../transport/client";
 
-interface Edit {
-  action: "add" | "remove" | "resize";
-  model: string; original: string; time: string; face_index: number;
-  undo_id: string; undone: boolean; old_mm: number; new_mm: number;
-}
+type Edit = {
+
+  model: string; original: string; time: string;
+  undo_id: string; undone: boolean; new_mm: number;
+} & ({ action: "batch"; members: { face_index: number; old_mm: number }[] }
+  | { action: "add" | "remove" | "resize"; face_index: number; old_mm: number });
 interface History { items: Edit[]; unavailable: string[]; error?: string }
 
 export function StepHistory({ project, busy }: { project: string; busy: boolean }) {
@@ -48,9 +49,14 @@ export function StepHistory({ project, busy }: { project: string; busy: boolean 
       <div style={{ maxHeight: 300, overflow: "auto" }}>
         {history.items.map(edit => <section key={edit.model + edit.undo_id + edit.undone}
           className="cad-result" style={{ overflowWrap: "anywhere", marginTop: 6 }}>
+          {edit.action === "batch" ? <details>
+            <summary>{edit.original} · отверстий — {edit.members.length} → Ø{edit.new_mm} мм</summary>
+            {edit.members.map(m => <div key={m.face_index}>Грань №{m.face_index + 1} · Ø{m.old_mm} мм</div>)}
+          </details> : <>
           <strong>{edit.original} · грань №{edit.face_index + 1}</strong>
           <span>{edit.action === "add" ? `Добавление Ø${edit.new_mm}` :
             edit.action === "remove" ? `Удаление Ø${edit.old_mm}` : `Ø ${edit.old_mm} → ${edit.new_mm}`} мм</span>
+          </>}
           <span>{edit.model} · {edit.undone ? "отменено" : "сохранено"}</span>
           <span className="sub">{new Date(edit.time).toLocaleString("ru-RU")}</span>
           <button disabled={busy || running} onClick={() => void refresh(edit)}>

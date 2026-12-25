@@ -144,15 +144,6 @@ def _cap(body, point):
 def resize_hole(body, face_index, diameter, output, min_wall_mm=0.5, *,
                 action="resize", point=None, depth_mm=0.0):
     """Записать STEP и проверить именно повторно прочитанное тело."""
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
-    from OCP.BRepCheck import BRepCheck_Analyzer
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
-    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
-    from OCP.IFSelect import IFSelect_RetDone
-    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
-    from OCP.TopExp import TopExp_Explorer
-
     if not math.isfinite(min_wall_mm) or min_wall_mm < 0:
         raise ValueError("Минимальная стенка должна быть неотрицательной.")
     if action not in ("add", "remove", "resize"):
@@ -176,66 +167,10 @@ def resize_hole(body, face_index, diameter, output, min_wall_mm=0.5, *,
             raise ValueError("Укажите другой диаметр.")
         start, end = hole["axis_start_mm"], hole["axis_end_mm"]
         direction, depth = hole["axis"], hole["depth_mm"]
-    axis = gp_Ax2(gp_Pnt(*start), gp_Dir(*direction))
-
-    def cylinder(d):
-        return BRepPrimAPI_MakeCylinder(axis, d / 2, depth).Shape()
-
-    def boolean(operation, a, b):
-        result = operation(a, b)
-        if not result.IsDone():
-            raise ValueError("Не удалось изменить тело.")
-        result.SimplifyResult()
-        shape = result.Shape()
-        if shape.IsNull() or not BRepCheck_Analyzer(shape).IsValid():
-            raise ValueError("После изменения получена некорректная геометрия.")
-        return shape
-
-    if action == "remove":
-        changed = boolean(BRepAlgoAPI_Fuse, body, cylinder(old))
-    elif diameter < old:
-        sleeve = boolean(BRepAlgoAPI_Cut, cylinder(old), cylinder(diameter))
-        changed = boolean(BRepAlgoAPI_Fuse, body, sleeve)
-    else:
-        changed = boolean(BRepAlgoAPI_Cut, body, cylinder(diameter))
-
-    def count(shape, kind):
-        it = TopExp_Explorer(shape, kind)
-        n = 0
-        while it.More():
-            n += 1
-            it.Next()
-        return n
-
-    if count(changed, TopAbs_SOLID) != 1:
-        raise ValueError("Изменение разделяет деталь.")
-    writer = STEPControl_Writer()
-    if (writer.Transfer(changed, STEPControl_AsIs) != IFSelect_RetDone
-            or writer.Write(str(output)) != IFSelect_RetDone):
-        raise ValueError("Не удалось записать STEP.")
-    parts = _components(output)
-    if len(parts) != 1:
-        raise ValueError("Ожидалось одно тело STEP.")
-    saved = parts[0][0]
     delta = math.pi * (old ** 2 - diameter ** 2) * depth / 4
-    actual = _volume(saved) - _volume(body)
-    def surface_count(shape):
-        # SimplifyResult может склеить соседние плоские грани П-профиля
-        # и половины цилиндра. Сравниваем оба тела после одинаковой обработки.
-        from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
-
-        merge = ShapeUpgrade_UnifySameDomain(shape, True, True, False)
-        merge.SetSafeInputMode(True)
-        merge.Build()
-        unified = merge.Shape()
-        if unified.IsNull() or not BRepCheck_Analyzer(unified).IsValid():
-            raise ValueError("Невозможно сопоставить грани после изменения.")
-        return count(unified, TopAbs_FACE)
-
     difference = {"add": 1, "remove": -1, "resize": 0}[action] * (2 if kind == "blind" else 1)
-    if (not math.isclose(actual, delta, rel_tol=1e-6, abs_tol=min(1e-7, abs(delta) * 1e-4))
-            or surface_count(body) + difference != surface_count(saved)):
-        raise ValueError("Изменение затрагивает край детали или соседние элементы.")
+    changed = _change(body, start, direction, depth, old, diameter)
+    saved, actual = _export(body, changed, output, delta, difference)
 
     def near(a, b):
         return np.linalg.norm(np.subtract(a, b)) <= 1e-6
@@ -262,3 +197,147 @@ def resize_hole(body, face_index, diameter, output, min_wall_mm=0.5, *,
                 raise ValueError(f"До соседней поверхности {wall:.6g} мм, минимум {min_wall_mm:g} мм.")
             return saved, dict(info, wall_mm=wall, min_wall_mm=min_wall_mm, result_face=row["face_index"])
     raise ValueError("Не удалось подтвердить диаметр, ось и глубину после записи STEP.")
+
+
+def _change(body, start, direction, depth, old, diameter):
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    axis = gp_Ax2(gp_Pnt(*start), gp_Dir(*direction))
+
+    def cylinder(d):
+        return BRepPrimAPI_MakeCylinder(axis, d / 2, depth).Shape()
+
+    def boolean(operation, a, b):
+        result = operation(a, b)
+        if not result.IsDone():
+            raise ValueError("Не удалось изменить тело.")
+        result.SimplifyResult()
+        shape = result.Shape()
+        if shape.IsNull() or not BRepCheck_Analyzer(shape).IsValid():
+            raise ValueError("После изменения получена некорректная геометрия.")
+        return shape
+
+    if diameter == 0:
+        changed = boolean(BRepAlgoAPI_Fuse, body, cylinder(old))
+    elif diameter < old:
+        sleeve = boolean(BRepAlgoAPI_Cut, cylinder(old), cylinder(diameter))
+        changed = boolean(BRepAlgoAPI_Fuse, body, sleeve)
+    else:
+        changed = boolean(BRepAlgoAPI_Cut, body, cylinder(diameter))
+
+    return changed
+
+
+def _export(body, changed, output, delta, difference, *, abs_tol=None):
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+
+    def count(shape, kind):
+        it = TopExp_Explorer(shape, kind)
+        n = 0
+        while it.More():
+            n += 1
+            it.Next()
+        return n
+
+    if count(changed, TopAbs_SOLID) != 1:
+        raise ValueError("Изменение разделяет деталь.")
+    writer = STEPControl_Writer()
+    if (writer.Transfer(changed, STEPControl_AsIs) != IFSelect_RetDone
+            or writer.Write(str(output)) != IFSelect_RetDone):
+        raise ValueError("Не удалось записать STEP.")
+    parts = _components(output)
+    if len(parts) != 1:
+        raise ValueError("Ожидалось одно тело STEP.")
+    saved = parts[0][0]
+    actual = _volume(saved) - _volume(body)
+    def surface_count(shape):
+        # SimplifyResult может склеить соседние плоские грани П-профиля
+        # и половины цилиндра. Сравниваем оба тела после одинаковой обработки.
+        from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+
+        merge = ShapeUpgrade_UnifySameDomain(shape, True, True, False)
+        merge.SetSafeInputMode(True)
+        merge.Build()
+        unified = merge.Shape()
+        if unified.IsNull() or not BRepCheck_Analyzer(unified).IsValid():
+            raise ValueError("Невозможно сопоставить грани после изменения.")
+        return count(unified, TopAbs_FACE)
+
+    if abs_tol is None:
+        abs_tol = min(1e-7, abs(delta) * 1e-4)
+    if (not math.isclose(actual, delta, rel_tol=1e-6, abs_tol=abs_tol)
+            or surface_count(body) + difference != surface_count(saved)):
+        raise ValueError("Изменение затрагивает край детали или соседние элементы.")
+
+    return saved, actual
+
+
+def resize_holes(body, face_indices, diameter, output, min_wall_mm=0.5):
+    """Индексы относятся к исходному телу. После записи сверяем оси по их концам."""
+    if (not isinstance(face_indices, list) or not 2 <= len(face_indices) <= 100
+            or any(type(i) is not int or i < 0 for i in face_indices)):
+        raise ValueError("Выберите от 2 до 100 сквозных отверстий.")
+    if not math.isfinite(diameter) or diameter <= 1e-6:
+        raise ValueError("Укажите положительный диаметр в мм.")
+    if not math.isfinite(min_wall_mm) or min_wall_mm < 0:
+        raise ValueError("Минимальная стенка должна быть неотрицательной.")
+
+    by_face = {i: row for row in _holes(body) for i in row["face_indices"]}
+    chosen = {}
+    seen = set()
+    for i in face_indices:
+        row = by_face.get(i)
+        if not row or row["kind"] != "through":
+            raise ValueError(f"Грань №{i+1} не относится к простому сквозному отверстию.")
+        if row["face_index"] in seen:
+            raise ValueError(f"Грань №{i+1} повторяет уже выбранное отверстие.")
+        if abs(row["diameter_mm"] - diameter) < 1e-6:
+            raise ValueError(f"Грань №{i+1} уже имеет заданный диаметр.")
+        seen.add(row["face_index"])
+        chosen[i] = row
+
+    # Сначала сузить большие отверстия, чтобы освободить материал для расширения соседних.
+    changed = body
+    deltas = []
+    for i, row in sorted(chosen.items(), key=lambda pair: -pair[1]["diameter_mm"]):
+        old, depth = row["diameter_mm"], row["depth_mm"]
+        delta = math.pi * (old ** 2 - diameter ** 2) * depth / 4
+        try:
+            result = _change(changed, row["axis_start_mm"], row["axis"], depth, old, diameter)
+            if not math.isclose(_volume(result) - _volume(changed), delta, rel_tol=1e-6,
+                                abs_tol=min(1e-7, abs(delta) * 1e-4)):
+                raise ValueError("Изменение затрагивает край или соседние элементы.")
+        except ValueError as exc:
+            raise ValueError(f"Грань №{i+1}. {exc}") from exc
+        changed = result
+        deltas.append(delta)
+
+    saved, actual = _export(body, changed, output, math.fsum(deltas), 0, abs_tol=1e-7)
+    candidates = [r for r in _holes(saved) if r["kind"] == "through"
+                  and abs(r["diameter_mm"] - diameter) < 1e-6]
+    members, faces = [], []
+    for i, row in chosen.items():
+        ends = np.array([row["axis_start_mm"], row["axis_end_mm"]])
+        matches = []
+        for candidate in candidates:
+            points = np.array([candidate["axis_start_mm"], candidate["axis_end_mm"]])
+            if any(np.linalg.norm(ends - pair, axis=1).max() <= 1e-6 for pair in (points, points[::-1])):
+                matches.append(candidate)
+        if len(matches) != 1 or matches[0]["face_index"] in faces:
+            raise ValueError(f"Грань №{i+1}. Не удалось подтвердить диаметр, ось и глубину.")
+        match = matches[0]
+        wall = _wall_distance(saved, match)
+        if wall + 1e-7 < min_wall_mm:
+            raise ValueError(f"Грань №{i+1}. До соседней поверхности {wall:.6g} мм, минимум {min_wall_mm:g} мм.")
+        faces.extend(match["face_indices"])
+        members.append(dict(face_index=i, old_mm=row["diameter_mm"], depth_mm=row["depth_mm"],
+                            result_face=match["face_index"], wall_mm=wall))
+    return saved, dict(action="batch", kind="through", count=len(members), members=members,
+                       new_mm=diameter, result_faces=faces, min_wall_mm=min_wall_mm,
+                       wall_mm=min(m["wall_mm"] for m in members), volume_change_mm3=actual)

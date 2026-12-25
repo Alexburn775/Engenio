@@ -8,7 +8,9 @@ interface Preview {
   url: string;
   preview_id: string;
   new_mm: number;
-  depth_mm: number;
+  depth_mm?: number;
+  result_faces?: number[];
+  members?: { face_index: number; depth_mm: number; wall_mm: number }[];
   wall_mm?: number;
   result_face: number;
   volume_change_mm3: number;
@@ -22,14 +24,15 @@ async function operation<T>(name: string, args: Record<string, unknown>) {
   return result;
 }
 
-export function StepResize({ project, model, revision, face, diameter, point, action = "resize", close }: {
+export function StepResize({ project, model, revision, face, diameter, batch, point, action = "resize", close }: {
+  batch?: { face_index: number; diameter_mm: number }[];
   point?: number[]; action?: "add" | "resize" | "remove";
   project: string; model: string; revision: string; face: number; diameter: number; close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const adding = action === "add", removing = action === "remove";
-  const title = adding ? "Добавить отверстие" : removing ? "Убрать отверстие" : "Изменить диаметр";
+  const title = batch ? "Изменить диаметр группы" : adding ? "Добавить отверстие" : removing ? "Убрать отверстие" : "Изменить диаметр";
   const [coords, setCoords] = useState(() => (point ?? []).map(n => String(Number(n.toFixed(7)))));
   const [blind, setBlind] = useState(false);
   const [depth, setDepth] = useState("");
@@ -48,7 +51,8 @@ export function StepResize({ project, model, revision, face, diameter, point, ac
   const validDepth = !blind || (/^\d+(?:[.,]\d+)?$/.test(depth.trim()) &&
     Number.isFinite(parse(depth)) && parse(depth) > 0);
   const valid = removing || /^\d+(?:[.,]\d+)?$/.test(input.trim()) && Number.isFinite(target)
-    && target > 0 && Math.abs(target - diameter) >= 1e-6;
+    && target > 0 && (batch ? batch.every(h => Math.abs(target - h.diameter_mm) >= 1e-6)
+      : Math.abs(target - diameter) >= 1e-6);
 
   useEffect(() => {
     const modal = dialog.current!;
@@ -59,7 +63,8 @@ export function StepResize({ project, model, revision, face, diameter, point, ac
     if (!preview) return;
     try {
       const view = mountStep(canvas.current!, preview.data, () => {});
-      view.update([preview.result_face]);
+      if (preview.result_faces) view.update([], undefined, preview.result_faces);
+      else view.update([preview.result_face]);
       return () => view.dispose();
     } catch (e) {
       setError(String(e));
@@ -71,9 +76,10 @@ export function StepResize({ project, model, revision, face, diameter, point, ac
     setBusy(true);
     setError("");
     try {
-      const name = "step_" + action + "_hole";
+      const name = batch ? "step_resize_holes" : "step_" + action + "_hole";
       const [x_mm, y_mm, z_mm] = coords.map(parse);
-      const args = { project, model, revision, face_index: face,
+      const args = { project, model, revision,
+        ...(batch ? { face_indices: batch.map(h => h.face_index) } : { face_index: face }),
         ...(!removing ? { diameter_mm: target, min_wall_mm } : {}),
         ...(adding ? { x_mm, y_mm, z_mm, depth_mm: blind ? parse(depth) : 0 } : {}) };
       if (saved) {
@@ -105,7 +111,7 @@ export function StepResize({ project, model, revision, face, diameter, point, ac
   return <dialog ref={dialog} className="cad-dialog" aria-label={title}
     onCancel={(event) => { event.preventDefault(); if (!busy) close(); }}>
     <header>
-      <strong>{model} · грань №{face + 1}</strong>
+      <strong>{model} · {batch ? `отверстий — ${batch.length}` : `грань №${face + 1}`}</strong>
       <button disabled={busy} onClick={close}>{saved ? "Готово" : "Отменить"}</button>
     </header>
     <div className="cad-work">
@@ -143,7 +149,15 @@ export function StepResize({ project, model, revision, face, diameter, point, ac
           {!validDepth && <span>Введите положительную глубину.</span>}
         </>}
         {removing && <p>Полость будет заполнена материалом. Проверьте восстановленную поверхность перед сохранением.</p>}
-        {!adding &&
+        {batch && <details>
+          <summary>Выбранные отверстия · {batch.length}</summary>
+          {batch.map((h, i) => <div key={h.face_index}>
+            №{h.face_index + 1} · Ø{h.diameter_mm.toLocaleString("ru-RU")} мм
+            {preview?.members && <> · глубина {preview.members[i].depth_mm.toLocaleString("ru-RU")} мм
+              · стенка {preview.members[i].wall_mm.toLocaleString("ru-RU")} мм</>}
+          </div>)}
+        </details>}
+        {!batch && !adding &&
         <span>Исходный Ø {diameter.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</span>}
         {!removing && <>
         <label>Новый диаметр, мм
@@ -164,7 +178,7 @@ export function StepResize({ project, model, revision, face, diameter, point, ac
         </>}
         {preview && <section className="cad-result">
           {removing ? <b>Отверстие заполнено</b> : <b>Ø {preview.new_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</b>}
-          <span>Глубина {preview.depth_mm.toLocaleString("ru-RU")} мм</span>
+          {preview.depth_mm != null && <span>Глубина {preview.depth_mm.toLocaleString("ru-RU")} мм</span>}
           {preview.wall_mm != null && <span>До ближайшей несмежной грани {preview.wall_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 6 })} мм</span>}
           Изменение объёма {preview.volume_change_mm3.toLocaleString("ru-RU")} мм³
         </section>}

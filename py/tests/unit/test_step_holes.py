@@ -215,6 +215,9 @@ class StepHolesTests(unittest.TestCase):
             row, = find_holes(body)["items"]
             self.assertEqual(row["kind"], "through")
             self.assertEqual(len(row["face_indices"]), 2)
+            from engenio.io.step_resize import resize_holes
+            with self.assertRaisesRegex(ValueError, "повторяет"):
+                resize_holes(body, row["face_indices"], 5., Path(folder) / "copy.step")
             for i, d in zip(row["face_indices"], (3., 6.)):
                 _, stats = resize_hole(body, i, d, Path(folder) / "copy.step")
                 self.assertAlmostEqual(stats["wall_mm"], 10 - d / 2)
@@ -354,5 +357,78 @@ class StepHolesTests(unittest.TestCase):
             self.assertEqual({e["action"] for e in history["items"]}, {"add", "remove"})
             undo = (folder, saved["copy"], saved["undo_id"])
             self.assertNotIn("error", asyncio.run(step_resize_undo(*undo)))
+            self.assertNotIn("error", asyncio.run(step_resize_redo(*undo)))
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_batch_checks_final_wall_and_rejects_blind(self):
+        from engenio.io.step_resize import resize_hole, resize_holes
+
+        part = self.cut(self.cut(self.box, self.pin()), self.pin(x=18.25))
+        part = self.cut(part, self.pin(x=20, y=22, z=4))
+        rows = find_holes(part)["items"]
+        ids = [r["face_index"] for r in rows if r["kind"] == "through"]
+        blind = next(r["face_index"] for r in rows if r["kind"] == "blind")
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "copy.step"
+            for i in ids:
+                resize_hole(part, i, 8., out)
+            with self.assertRaisesRegex(ValueError, "0.25 мм"):
+                resize_holes(part, ids, 8., out)
+            for invalid in [ids[:1], ids + [blind], ids * 2, ids + [999]]:
+                with self.assertRaises(ValueError):
+                    resize_holes(part, invalid, 8., out)
+
+    def test_batch_mixed_diameters(self):
+        from engenio.io.step_resize import resize_holes
+
+        part = self.cut(self.cut(self.box, self.pin()), self.pin(x=20, radius=4))
+        ids = [r["face_index"] for r in find_holes(part)["items"]]
+        with tempfile.TemporaryDirectory() as folder:
+            saved, stats = resize_holes(part, ids, 6., Path(folder) / "copy.step")
+            self.assertEqual([r["diameter_mm"] for r in find_holes(saved)["items"]], [6., 6.])
+            self.assertEqual(sorted(m["old_mm"] for m in stats["members"]), [4., 8.])
+
+    def test_batch_one_copy_and_bound_preview(self):
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+        from engenio.tools.ops_models import (step_holes, step_resize_holes, step_resize_history,
+                                              step_resize_redo, step_resize_undo)
+        from engenio.tools.registry import OPS, validate_args
+
+        part = BRepPrimAPI_MakeBox(75, 30, 10).Shape()
+        for x in (7, 21, 35, 49):
+            for y in (7, 21):
+                part = self.cut(part, self.pin(x=x, y=y, radius=3))
+        part = self.cut(part, self.pin(x=65))
+        with tempfile.TemporaryDirectory() as folder, cache_session():
+            root = Path(folder)
+            (root / "engenio.toml").touch()
+            imported = root / "imported" / "part"
+            imported.mkdir(parents=True)
+            source = imported / "source.step"
+            writer = STEPControl_Writer()
+            writer.Transfer(part, STEPControl_AsIs)
+            writer.Write(str(source))
+            original = source.read_bytes()
+            digest = hashlib.sha256(original).hexdigest()
+            (imported / "meta.json").write_text(json.dumps(dict(digest=digest, step={"faces": 15})))
+            page = asyncio.run(step_holes(folder, "part"))
+            ids = [h["face_index"] for h in page["items"] if h["diameter_mm"] == 6.]
+            args = validate_args(OPS["step_resize_holes"], dict(
+                project=folder, model="part", revision=page["revision"], face_indices=ids, diameter_mm=8.))
+            preview = asyncio.run(step_resize_holes(**args))
+            self.assertEqual(preview["count"], 8)
+            args["preview_id"] = preview["preview_id"]
+            for change in (dict(face_indices=ids[:-1]), dict(revision="old"), dict(min_wall_mm=4.)):
+                self.assertIn("error", asyncio.run(step_resize_holes(**{**args, **change})))
+            self.assertEqual(list(imported.parent.iterdir()), [imported])
+            saved = asyncio.run(step_resize_holes(**args))
+            holes = asyncio.run(step_holes(folder, saved["copy"]))
+            self.assertEqual(sorted(h["diameter_mm"] for h in holes["items"]), [4.] + [8.] * 8)
+            entry, = asyncio.run(step_resize_history(folder))["items"]
+            self.assertEqual(entry["members"], preview["members"])
+            undo = (folder, saved["copy"], saved["undo_id"])
+            self.assertNotIn("error", asyncio.run(step_resize_undo(*undo)))
+            self.assertTrue(asyncio.run(step_resize_history(folder))["items"][0]["undone"])
             self.assertNotIn("error", asyncio.run(step_resize_redo(*undo)))
             self.assertEqual(source.read_bytes(), original)
