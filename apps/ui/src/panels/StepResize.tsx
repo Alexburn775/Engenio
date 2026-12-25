@@ -8,7 +8,8 @@ interface Preview {
   url: string;
   preview_id: string;
   new_mm: number;
-  wall_mm: number;
+  depth_mm: number;
+  wall_mm?: number;
   result_face: number;
   volume_change_mm3: number;
   data: StepData;
@@ -21,11 +22,17 @@ async function operation<T>(name: string, args: Record<string, unknown>) {
   return result;
 }
 
-export function StepResize({ project, model, revision, face, diameter, close }: {
+export function StepResize({ project, model, revision, face, diameter, point, action = "resize", close }: {
+  point?: number[]; action?: "add" | "resize" | "remove";
   project: string; model: string; revision: string; face: number; diameter: number; close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const adding = action === "add", removing = action === "remove";
+  const title = adding ? "Добавить отверстие" : removing ? "Убрать отверстие" : "Изменить диаметр";
+  const [coords, setCoords] = useState(() => (point ?? []).map(n => String(Number(n.toFixed(7)))));
+  const [blind, setBlind] = useState(false);
+  const [depth, setDepth] = useState("");
   const [input, setInput] = useState("");
   const [minimum, setMinimum] = useState("0,5");
   const [preview, setPreview] = useState<Preview>();
@@ -35,7 +42,12 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
   const target = Number(input.trim().replace(",", "."));
   const min_wall_mm = Number(minimum.trim().replace(",", "."));
   const wallValid = /^\d+(?:[.,]\d+)?$/.test(minimum.trim()) && Number.isFinite(min_wall_mm);
-  const valid = /^\d+(?:[.,]\d+)?$/.test(input.trim()) && Number.isFinite(target)
+  const parse = (s: string) => Number(s.trim().replace(",", "."));
+  const validCenter = coords.length === 3 && coords.every(s =>
+    /^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:e[+-]?\d+)?$/i.test(s.trim()) && Number.isFinite(parse(s)));
+  const validDepth = !blind || (/^\d+(?:[.,]\d+)?$/.test(depth.trim()) &&
+    Number.isFinite(parse(depth)) && parse(depth) > 0);
+  const valid = removing || /^\d+(?:[.,]\d+)?$/.test(input.trim()) && Number.isFinite(target)
     && target > 0 && Math.abs(target - diameter) >= 1e-6;
 
   useEffect(() => {
@@ -59,7 +71,11 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
     setBusy(true);
     setError("");
     try {
-      const args = { project, model, revision, face_index: face, diameter_mm: target, min_wall_mm };
+      const name = "step_" + action + "_hole";
+      const [x_mm, y_mm, z_mm] = coords.map(parse);
+      const args = { project, model, revision, face_index: face,
+        ...(!removing ? { diameter_mm: target, min_wall_mm } : {}),
+        ...(adding ? { x_mm, y_mm, z_mm, depth_mm: blind ? parse(depth) : 0 } : {}) };
       if (saved) {
         await operation("step_resize_undo", { project, model: saved.copy, undo_id: saved.undo_id });
         setSaved(undefined);
@@ -68,11 +84,11 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
         await useDoc.getState().loadModels();
         close();
       } else if (preview) {
-        const copy = await operation<Saved>("step_resize_hole", { ...args, preview_id: preview.preview_id });
+        const copy = await operation<Saved>(name, { ...args, preview_id: preview.preview_id });
         setSaved(copy);
         await useDoc.getState().loadModels();
       } else {
-        const result = await operation<Omit<Preview, "data">>("step_resize_hole", args);
+        const result = await operation<Omit<Preview, "data">>(name, args);
         if (!/^\/obj\/[a-f0-9]{64}\.json$/.test(result.url)) throw new Error("Нет данных STEP.");
         const { token } = await endpoint();
         const response = await fetch(result.url, { headers: { "X-Engenio-Token": token } });
@@ -86,7 +102,7 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
     }
   }
 
-  return <dialog ref={dialog} className="cad-dialog" aria-label="Изменить диаметр"
+  return <dialog ref={dialog} className="cad-dialog" aria-label={title}
     onCancel={(event) => { event.preventDefault(); if (!busy) close(); }}>
     <header>
       <strong>{model} · грань №{face + 1}</strong>
@@ -95,11 +111,41 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
     <div className="cad-work">
       {preview ? <canvas ref={canvas} aria-label="Предпросмотр изменённой детали" /> :
         <div style={{ display: "grid", placeItems: "center", padding: 20 }}>
-          {busy ? "Проверяю геометрию…" : "Задайте новый диаметр для предпросмотра"}
+          {busy ? "Проверяю геометрию…" : removing ? "Откройте предпросмотр заполненной детали" : "Задайте диаметр для предпросмотра"}
         </div>}
       <aside aria-live="polite">
-        <strong>Сквозное отверстие</strong>
-        <span>Исходный Ø {diameter.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</span>
+        <strong>{title}</strong>
+        {adding && <>
+          <p>Центр на выбранной грани в координатах STEP, мм</p>
+          {coords.map((value, i) => <label key={i}>{"XYZ"[i]}
+            <input className="field" style={{ width: "100%" }} inputMode="text" value={value}
+              disabled={busy || !!saved} onChange={(e) => {
+                setCoords(coords.map((n, j) => i === j ? e.target.value : n));
+                setPreview(undefined); setError("");
+              }} />
+          </label>)}
+          <label>Тип отверстия
+            <select className="field" style={{ width: "100%" }} value={blind ? "blind" : "through"}
+              disabled={busy || !!saved} onChange={(e) => {
+                setBlind(e.target.value === "blind"); setPreview(undefined); setError("");
+              }}>
+              <option value="through">Через первую стенку</option>
+              <option value="blind">Глухое с плоским дном</option>
+            </select>
+          </label>
+          {blind && <label>Глубина, мм
+            <input className="field" style={{ width: "100%" }} value={depth} inputMode="decimal"
+              disabled={busy || !!saved} onChange={(e) => {
+                setDepth(e.target.value); setPreview(undefined); setError("");
+              }} />
+          </label>}
+          {!validCenter && <span>Проверьте координаты центра.</span>}
+          {!validDepth && <span>Введите положительную глубину.</span>}
+        </>}
+        {removing && <p>Полость будет заполнена материалом. Проверьте восстановленную поверхность перед сохранением.</p>}
+        {!adding &&
+        <span>Исходный Ø {diameter.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</span>}
+        {!removing && <>
         <label>Новый диаметр, мм
           <input className="field" style={{ width: "100%" }} inputMode="decimal" value={input}
             disabled={busy || !!saved} onChange={(e) => {
@@ -115,15 +161,17 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
         </label>
         {!wallValid && <span>Введите число от 0.</span>}
         <p>Проверяется расстояние до несмежных поверхностей. Подберите порог под технологию изготовления.</p>
+        </>}
         {preview && <section className="cad-result">
-          <b>Ø {preview.new_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</b>
-          <span>До ближайшей несмежной грани {preview.wall_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 6 })} мм</span>
+          {removing ? <b>Отверстие заполнено</b> : <b>Ø {preview.new_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</b>}
+          <span>Глубина {preview.depth_mm.toLocaleString("ru-RU")} мм</span>
+          {preview.wall_mm != null && <span>До ближайшей несмежной грани {preview.wall_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 6 })} мм</span>}
           Изменение объёма {preview.volume_change_mm3.toLocaleString("ru-RU")} мм³
         </section>}
         <p>Сохраняется отдельная деталь в «Моделях». Исходная сборка и объекты на столе останутся без изменений.</p>
         {saved && <div style={{ overflowWrap: "anywhere" }}>Копия сохранена в {saved.path}</div>}
         {error && <div role="alert" className="alert">{error}</div>}
-        <button disabled={!valid || !wallValid || busy} onClick={() => void act()}>
+        <button disabled={!valid || !wallValid || (adding && (!validCenter || !validDepth)) || busy} onClick={() => void act()}>
           {busy ? "Выполняю…" : saved ? "Отменить сохранение" : preview ? "Сохранить копию STEP" : "Предпросмотр"}
         </button>
       </aside>

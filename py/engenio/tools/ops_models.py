@@ -883,6 +883,73 @@ async def step_resize_hole(
     preview_id: Annotated[str, Arg(help="для сохранения после подтверждения")] = "",
     min_wall_mm: Annotated[float, Arg(help="минимум до несмежных поверхностей, мм")] = 0.5,
 ) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, min_wall_mm)
+
+
+@op("step_drill_faces", cli_name="step-drill-faces", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Плоские грани STEP",
+    summary="Грани для сверления. Координаты в системе STEP, мм. Центр площади может лежать вне грани.")
+async def step_drill_faces(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    offset: Annotated[int, Arg(help="первый индекс грани")] = 0,
+    limit: Annotated[int, Arg(help="число плоских граней от 1 до 100")] = 50,
+) -> dict[str, Any]:
+    from engenio.io.step_resize import drill_faces
+    from engenio.io.step_review import review_bodies
+
+    def run():
+        _, _, _, source, digest, index = _step_source(project, model)
+        bodies = review_bodies(source, digest)
+        if type(index) is not int or not 0 <= index < len(bodies):
+            raise ValueError("Компонент не найден.")
+        page = drill_faces(bodies[index], offset, limit)
+        return dict(page, model=model, revision=f"{digest}:{index}",
+                    report=f"Плоских граней на странице — {len(page['items'])}.")
+
+    return _guard(run)
+
+
+@op("step_add_hole", cli_name="step-add-hole", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Добавить отверстие STEP",
+    summary="По нормали внутрь первой стенки. Сначала предпросмотр, после подтверждения "
+            "пользователя повторите с preview_id для сохранения копии.")
+async def step_add_hole(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_drill_faces")],
+    face_index: Annotated[int, Arg(help="индекс плоской грани с нуля")],
+    diameter_mm: Annotated[float, Arg(help="диаметр в мм")],
+    x_mm: Annotated[float, Arg(help="X центра на грани в координатах STEP")],
+    y_mm: Annotated[float, Arg(help="Y центра на грани в координатах STEP")],
+    z_mm: Annotated[float, Arg(help="Z центра на грани в координатах STEP")],
+    depth_mm: Annotated[float, Arg(help="0 — насквозь в первой стенке, больше 0 — глухое с плоским дном")] = 0.,
+    min_wall_mm: Annotated[float, Arg(help="минимум до несмежных поверхностей, мм")] = 0.5,
+    preview_id: Annotated[str, Arg(help="идентификатор подтверждённого предпросмотра")] = "",
+) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, min_wall_mm,
+                      "add", [float(x_mm), float(y_mm), float(z_mm)], float(depth_mm))
+
+
+@op("step_remove_hole", cli_name="step-remove-hole", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Убрать отверстие STEP",
+    summary="Заполнить простое сквозное или глухое отверстие. После подтверждения "
+            "пользователя повторите с preview_id для сохранения копии.")
+async def step_remove_hole(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_holes")],
+    face_index: Annotated[int, Arg(help="индекс цилиндрической грани из step_holes")],
+    preview_id: Annotated[str, Arg(help="идентификатор подтверждённого предпросмотра")] = "",
+) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_index, 0., preview_id, 0., "remove")
+
+
+def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, min_wall_mm,
+               action="resize", point=None, depth_mm=0.):
     import hashlib
     import json
     import tempfile
@@ -903,15 +970,19 @@ async def step_resize_hole(
         with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as temp:
             output = Path(temp.name)
         try:
-            body, stats = resize_hole(bodies[index], face_index, float(diameter_mm), output, min_wall_mm)
+            body, stats = resize_hole(bodies[index], face_index, float(diameter_mm), output, min_wall_mm,
+                                      action=action, point=point, depth_mm=depth_mm)
             data = json.dumps(inspect_body(body), allow_nan=False, separators=(",", ":")).encode()
-            params = [model, revision, face_index, float(diameter_mm), float(min_wall_mm)]
+            params = [action, model, revision, face_index, float(diameter_mm), float(min_wall_mm), point, depth_mm]
             token = hashlib.sha256(json.dumps(params).encode() + data).hexdigest()
             if not preview_id:
                 with BuildCache(root / ".engenio" / "cache") as cache:
                     blob = cache.put_blob(data, "json", kind="step-inspect")
+                label = {"add": f"Новое отверстие Ø{diameter_mm:g} мм",
+                         "remove": f"Заполнение отверстия Ø{stats['old_mm']:g} мм",
+                         "resize": f"Ø{stats['old_mm']:g} → Ø{diameter_mm:g} мм"}[action]
                 return dict(stats, preview_id=token, url=f"/obj/{blob}.json",
-                            report=f"Предпросмотр Ø{stats['old_mm']:g} → Ø{diameter_mm:g} мм. "
+                            report=f"Предпросмотр. {label}. Глубина {stats['depth_mm']:g} мм. "
                                    "Для сохранения копии требуется подтверждение.")
             if token != preview_id:
                 raise ValueError("Предпросмотр не совпадает. Повторите проверку.")
@@ -974,12 +1045,13 @@ def _resize_record(folder, model):
     if meta["name"] != model:
         raise ValueError("Имя копии изменилось.")
     return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+                action=edit.get("action", "resize"), depth_mm=edit["depth_mm"],
                 old_mm=edit["old_mm"], new_mm=edit["new_mm"], face_index=edit["face_index"])
 
 
 @op("step_resize_history", cli_name="step-resize-history", group="чужие модели",
     isolate=True, title="История правок STEP",
-    summary="Сохранённые и отменённые изменения диаметра в проекте.")
+    summary="Сохранённые и отменённые правки отверстий в проекте.")
 async def step_resize_history(project: Project) -> dict[str, Any]:
     from engenio.build.imported import imported_dir
 

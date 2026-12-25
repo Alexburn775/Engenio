@@ -255,3 +255,104 @@ class StepHolesTests(unittest.TestCase):
             self.assertAlmostEqual(stats["wall_mm"], 0.05)
             for limit in (-1., float("nan"), float("inf")):
                 self.assertRaises(ValueError, resize_hole, part, idx, 6., path, limit)
+
+    def test_create_and_fill_through_and_blind(self):
+        from engenio.io.step_resize import _volume, drill_faces, resize_hole
+
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "edited.step"
+            for face in drill_faces(self.box, 0, 100)["items"]:
+                for depth in (0., 4.):
+                    with self.subTest(normal=face["outward"], depth=depth):
+                        cut, stats = resize_hole(self.box, face["face_index"], 3., out,
+                                                 action="add", point=face["centroid_mm"], depth_mm=depth)
+                        self.assertEqual(stats["kind"], "blind" if depth else "through")
+                        filled, result = resize_hole(cut, stats["result_face"], 0., out, action="remove")
+                        self.assertEqual(find_holes(filled)["items"], [])
+                        self.assertAlmostEqual(_volume(filled), _volume(self.box))
+                        self.assertAlmostEqual(result["volume_change_mm3"], -stats["volume_change_mm3"])
+
+    def test_drill_first_wall_only(self):
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        from OCP.gp import gp_Pnt
+        from engenio.io.step_resize import drill_faces, resize_hole
+
+        def block(z, width, height):
+            return BRepPrimAPI_MakeBox(gp_Pnt(0, 0, z), width, 30, height).Shape()
+
+        part = BRepAlgoAPI_Fuse(block(0, 30, 4), block(4, 3, 12)).Shape()
+        part = BRepAlgoAPI_Fuse(part, block(16, 30, 4)).Shape()
+        top = next(f["face_index"] for f in drill_faces(part, 0, 100)["items"]
+                   if f["outward"][2] > 0.99 and f["centroid_mm"][2] > 19.)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "edited.step"
+            cut, result = resize_hole(part, top, 4., path, action="add", point=(10, 10, 20))
+            self.assertAlmostEqual(result["depth_mm"], 4.)
+            self.assertEqual(len(find_holes(cut)["items"]), 1)
+            for x, depth in [(4, 0), (10, 4), (10, 18)]:
+                with self.assertRaises(ValueError):
+                    resize_hole(part, top, 4., path, action="add", point=(x, 10, 20), depth_mm=depth)
+
+    def test_reject_unsafe_drill_and_ambiguous_removal(self):
+        from engenio.io.step_resize import drill_faces, resize_hole
+
+        part = self.cut(self.box, self.pin())
+        top = next(f["face_index"] for f in drill_faces(part, 0, 100)["items"] if f["outward"][2] > .99)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "copy.step"
+            for x, z, depth in [(10, 10, 0), (13, 10, 0), (14.1, 10, 0), (20, 10, 9.9),
+                                (1, 10, 0), (15, 11, 0), (16, 10, -1), (float("nan"), 10, 0)]:
+                with self.assertRaises(ValueError):
+                    resize_hole(part, top, 4., path, action="add", point=(x, 10, z), depth_mm=depth)
+            notch = self.cut(self.box, self.pin(x=0))
+            index = find_holes(notch)["items"][0]["face_index"]
+            with self.assertRaises(ValueError):
+                resize_hole(notch, index, 0., path, action="remove")
+            cut, stats = resize_hole(part, top, 4., path, action="add", point=(20, 10, 10))
+            filled, _ = resize_hole(cut, stats["result_face"], 0., path, action="remove")
+            row, = find_holes(filled)["items"]
+            self.assertAlmostEqual(row["axis_start_mm"][0], 10.)
+
+    def test_hole_ops_copy_history_and_revision(self):
+        from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+        from engenio.tools.ops_models import (step_add_hole, step_drill_faces, step_holes, step_remove_hole,
+                                              step_resize_history, step_resize_redo, step_resize_undo)
+        from engenio.tools.registry import OPS, validate_args
+
+        with tempfile.TemporaryDirectory() as folder, cache_session():
+            root = Path(folder)
+            (root / "engenio.toml").touch()
+            imported = root / "imported" / "part"
+            imported.mkdir(parents=True)
+            source = imported / "source.step"
+            writer = STEPControl_Writer()
+            writer.Transfer(self.box, STEPControl_AsIs)
+            writer.Write(str(source))
+            original = source.read_bytes()
+            digest = hashlib.sha256(original).hexdigest()
+            (imported / "meta.json").write_text(json.dumps(dict(digest=digest, step={"faces": 6})))
+            planes = asyncio.run(step_drill_faces(folder, "part"))
+            face = next(f for f in planes["items"] if f["outward"][2] > .99)
+            args = validate_args(OPS["step_add_hole"], dict(
+                project=folder, model="part", revision=planes["revision"], face_index=face["face_index"],
+                diameter_mm=4., x_mm=10., y_mm=10., z_mm=10., depth_mm=5.))
+            args["preview_id"] = asyncio.run(step_add_hole(**args))["preview_id"]
+            for change in (dict(x_mm=15.), dict(depth_mm=0.), dict(revision="old")):
+                self.assertIn("error", asyncio.run(step_add_hole(**{**args, **change})))
+            self.assertEqual(list(imported.parent.iterdir()), [imported])
+            copy = asyncio.run(step_add_hole(**args))["copy"]
+            holes = asyncio.run(step_holes(folder, copy))
+            row, = holes["items"]
+            self.assertEqual(row["kind"], "blind")
+            params = (folder, copy, holes["revision"], row["face_index"])
+            preview = asyncio.run(step_remove_hole(*params))
+            self.assertIn("error", asyncio.run(step_remove_hole(*params, args["preview_id"])))
+            saved = asyncio.run(step_remove_hole(*params, preview["preview_id"]))
+            self.assertEqual(asyncio.run(step_holes(folder, saved["copy"]))["items"], [])
+            history = asyncio.run(step_resize_history(folder))
+            self.assertEqual({e["action"] for e in history["items"]}, {"add", "remove"})
+            undo = (folder, saved["copy"], saved["undo_id"])
+            self.assertNotIn("error", asyncio.run(step_resize_undo(*undo)))
+            self.assertNotIn("error", asyncio.run(step_resize_redo(*undo)))
+            self.assertEqual(source.read_bytes(), original)

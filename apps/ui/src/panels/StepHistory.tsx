@@ -3,6 +3,7 @@ import { useDoc } from "../store/doc";
 import { runOp } from "../transport/client";
 
 interface Edit {
+  action: "add" | "remove" | "resize";
   model: string; original: string; time: string; face_index: number;
   undo_id: string; undone: boolean; old_mm: number; new_mm: number;
 }
@@ -36,7 +37,7 @@ export function StepHistory({ project, busy }: { project: string; busy: boolean 
   }
 
   return <details className="cad-face" onToggle={(e) => { if (e.currentTarget.open) void refresh(); }}>
-    <summary style={{ cursor: "pointer" }}>История изменения диаметров STEP</summary>
+    <summary style={{ cursor: "pointer" }}>История правок отверстий STEP</summary>
     <button disabled={busy || running} onClick={() => void refresh()}>
       {running ? "Обновляю…" : "Обновить историю"}
     </button>
@@ -48,7 +49,8 @@ export function StepHistory({ project, busy }: { project: string; busy: boolean 
         {history.items.map(edit => <section key={edit.model + edit.undo_id + edit.undone}
           className="cad-result" style={{ overflowWrap: "anywhere", marginTop: 6 }}>
           <strong>{edit.original} · грань №{edit.face_index + 1}</strong>
-          <span>Ø {edit.old_mm} → {edit.new_mm} мм</span>
+          <span>{edit.action === "add" ? `Добавление Ø${edit.new_mm}` :
+            edit.action === "remove" ? `Удаление Ø${edit.old_mm}` : `Ø ${edit.old_mm} → ${edit.new_mm}`} мм</span>
           <span>{edit.model} · {edit.undone ? "отменено" : "сохранено"}</span>
           <span className="sub">{new Date(edit.time).toLocaleString("ru-RU")}</span>
           <button disabled={busy || running} onClick={() => void refresh(edit)}>
