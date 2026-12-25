@@ -109,6 +109,65 @@ class StepTests(unittest.TestCase):
         self.assertEqual(overlap["kind"], "overlap")
         self.assertAlmostEqual(overlap["value"], 4 * np.pi)
 
+    def test_repeated_step_instances(self):
+        from unittest.mock import patch
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+        from OCP.IFSelect import IFSelect_RetDone
+        from OCP.STEPCAFControl import STEPCAFControl_Writer
+        from OCP.TCollection import TCollection_ExtendedString
+        from OCP.TDocStd import TDocStd_Document
+        from OCP.TopLoc import TopLoc_Location
+        from OCP.XCAFDoc import XCAFDoc_DocumentTool
+        from engenio.io import step
+
+        doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
+        tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+        root = tool.NewShape()
+        pin = tool.AddShape(BRepPrimAPI_MakeBox(2., 3., 5.).Shape(), False)
+        for i in range(3):
+            loc = gp_Trsf()
+            loc.SetRotation(gp_Ax1(gp_Pnt(), gp_Dir(0, 0, 1)), i * np.pi / 4)
+            loc.SetTranslationPart(gp_Vec(i * 10., 3., -2.))
+            tool.AddComponent(root, pin, TopLoc_Location(loc))
+        tool.UpdateAssemblies()
+        writer = STEPCAFControl_Writer()
+        self.assertTrue(writer.Transfer(doc))
+        self.assertEqual(writer.Write(str(self.path)), IFSelect_RetDone)
+
+        with patch.object(step, "_body_data", wraps=step._body_data) as build:
+            data = step.read_components(self.path)
+            self.assertEqual(build.call_count, 1)
+        self.assertEqual(len(data), 3)
+        reference = step._components(self.path)
+        for (v, t, info), (body, groups, label) in zip(data, reference, strict=True):
+            rv, rt, props = step._body_data(body)
+            np.testing.assert_allclose(v, rv, rtol=0, atol=1e-10)
+            np.testing.assert_array_equal(t, rt)
+            np.testing.assert_allclose(info["size_mm"], props["size_mm"], atol=1e-10)
+            self.assertAlmostEqual(info["volume_mm3"], props["volume_mm3"])
+            self.assertEqual((info["groups"], info["label"]), (groups, label))
+        self.assertFalse(np.shares_memory(data[0][0], data[1][0]))
+        self.assertFalse(np.shares_memory(data[0][1], data[1][1]))
+        self.assertIsNot(data[0][2], data[1][2])
+
+    def test_distinct_bodies_and_cache_lifetime(self):
+        from unittest.mock import patch
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        from engenio.io import step
+
+        a, b = [BRepPrimAPI_MakeBox(2., 3., 5.).Shape() for _ in range(2)]
+        bodies = [(a, [], "A"), (b, [], "B"), (a, [], "C")]
+        with patch.object(step, "_components", return_value=bodies), \
+                patch.object(step, "_body_data", wraps=step._body_data) as build:
+            for _ in range(2):
+                meshes = step.component_meshes(self.path)
+                self.assertEqual([m.metadata["engenio_step"]["label"] for m in meshes],
+                                 ["A", "B", "C"])
+                meshes[0].apply_translation([10., 0., 0.])
+                np.testing.assert_allclose(meshes[2].bounds[0], [0., 0., 0.])
+            self.assertEqual(build.call_count, 4)
+
     def test_invalid_file(self):
         self.path.write_text("invalid")
         with self.assertRaises(ValueError):
