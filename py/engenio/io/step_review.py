@@ -1,0 +1,151 @@
+"""Проверка исходной сборки и кэш последнего STEP для дочерних процессов."""
+import hashlib
+import io
+import math
+import os
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+from engenio.io.step import _body_relation, _components
+
+_directory = None
+_MAX_BYTES = 64 * 1024 * 1024
+_LIMIT = 500
+
+
+@contextmanager
+def cache_session():
+    # fork наследует путь. Не читаем бинарную геометрию из каталога проекта.
+    global _directory
+    try:
+        folder = tempfile.TemporaryDirectory(prefix="engenio-step-", ignore_cleanup_errors=True)
+    except OSError:
+        yield
+        return
+    previous = _directory
+    with folder:
+        _directory = Path(folder.name)
+        try:
+            yield
+        finally:
+            _directory = previous
+
+
+def _restore(path, key):
+    from OCP.BinTools import BinTools
+    from OCP.TopoDS import TopoDS_Iterator, TopoDS_Shape
+
+    with path.open("rb") as stream:
+        if stream.read(32) != key:
+            return None
+        checksum = stream.read(32)
+        data = stream.read(_MAX_BYTES + 1)
+    if len(data) > _MAX_BYTES or hashlib.sha256(data).digest() != checksum:
+        return None
+    shape = TopoDS_Shape()
+    BinTools.Read_s(shape, io.BytesIO(data))
+    items = TopoDS_Iterator(shape)
+    bodies = []
+    while items.More():
+        bodies.append(items.Value())
+        items.Next()
+    return bodies
+
+
+def _save(path, key, bodies):
+    from OCP.BinTools import BinTools
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+
+    builder = BRep_Builder()
+    shape = TopoDS_Compound()
+    builder.MakeCompound(shape)
+    for body in bodies:
+        builder.Add(shape, body)
+    buf = io.BytesIO()
+    BinTools.Write_s(shape, buf)
+    data = buf.getbuffer()
+    if len(data) > _MAX_BYTES:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(key + hashlib.sha256(data).digest())
+            stream.write(data)
+            stream.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def review_bodies(source, digest):
+    """Вызывается после проверки SHA-256 исходника, до триангуляции."""
+    if _directory is None:
+        return [item[0] for item in _components(source)]
+    path = _directory / "last.brep"
+    key = bytes.fromhex(digest)
+    try:
+        cached = _restore(path, key)
+        if cached:
+            return cached
+    except Exception:
+        pass  # Повреждение кэша или несовместимый BinTools не мешают чтению STEP.
+    bodies = [item[0] for item in _components(source)]
+    if hashlib.sha256(source.read_bytes()).digest() != key:
+        raise ValueError("Исходник STEP изменён во время чтения.")
+    try:
+        _save(path, key, bodies)
+    except Exception:
+        pass
+    return bodies
+
+
+def _candidates(bodies, margin):
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
+    boxes = []
+    for i, body in enumerate(bodies):
+        box = Bnd_Box()
+        BRepBndLib.Add_s(body, box, False)
+        if box.IsVoid() or box.IsOpen():
+            raise ValueError("Не удалось определить границы компонента STEP.")
+        boxes.append((*box.Get(), i))
+    boxes.sort()
+    for pos, (x, y, z, xx, yy, zz, i) in enumerate(boxes):
+        for k in range(pos + 1, len(boxes)):
+            a, b, c, _, e, f, j = boxes[k]
+            if a > xx + margin:
+                break
+            if b <= yy + margin and y <= e + margin and c <= zz + margin and z <= f + margin:
+                yield i, j
+
+
+def check_assembly(bodies, names, clearance):
+    from OCP.Precision import Precision
+
+    if not math.isfinite(clearance) or clearance < 0:
+        raise ValueError("Укажите конечный неотрицательный зазор в мм.")
+    if len(bodies) < 2 or set(names) != set(range(len(bodies))):
+        raise ValueError("Состав сборки неполный. Повторите импорт STEP.")
+    counts = dict(overlap=0, error=0, gap=0, contact=0)
+    rows = {kind: [] for kind in counts}
+    exact = 0
+    for i, j in _candidates(bodies, clearance + Precision.Confusion_s()):
+        exact += 1
+        try:
+            relation = _body_relation(bodies[i], bodies[j])
+            kind, value = relation["kind"], relation["value"]
+            if not math.isfinite(value):
+                raise ValueError
+        except Exception:
+            kind, value = "error", None
+        if kind == "gap" and value > clearance:
+            continue
+        counts[kind] += 1
+        if len(rows[kind]) < _LIMIT:
+            rows[kind].append(dict(model=names[i], peer=names[j], kind=kind, value=value))
+    n = len(bodies)
+    return dict(total=n * (n - 1) // 2, exact=exact, counts=counts,
+                pairs=[row for group in rows.values() for row in group][:_LIMIT])

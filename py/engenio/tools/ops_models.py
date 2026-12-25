@@ -680,6 +680,79 @@ async def font_add(
     return _guard(run)
 
 
+def _step_source(project, model):
+    import hashlib
+    import json
+    from engenio.build.imported import NAME_RE, imported_dir
+
+    root = project_root_only(project)
+    if not NAME_RE.fullmatch(model):
+        raise ValueError("Недопустимое имя модели.")
+    base = imported_dir(root)
+    folder = base / model
+    meta_path = (folder / "meta.json").resolve()
+    if not meta_path.is_relative_to(root):
+        raise ValueError("Описание модели вне проекта.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not meta.get("step"):
+        raise ValueError("Выберите модель STEP.")
+    digest = meta.get("file_digest", meta["digest"])
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Повреждено описание STEP.")
+    if "file_digest" in meta:
+        source = base / "step.sources" / f"{digest}.step"
+        index = meta["object"]["index"]
+    else:
+        source = folder / "source.step"
+        if not source.is_file():
+            source = folder / "source.stp"
+        index = 0
+    source = source.resolve()
+    if not source.is_relative_to(root) or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+        raise ValueError("Исходник STEP изменён. Повторите импорт.")
+    return root, base, meta, source, digest, index
+
+
+@op("step_assembly_check", cli=False, mcp=False, group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Проверить сборку STEP",
+    summary="Пересечения, касания и зазоры до заданного порога в исходной сборке.")
+async def step_assembly_check(
+    project: Project,
+    model: Annotated[str, Arg(help="компонент сборки STEP")],
+    clearance: Annotated[float, Arg(help="максимальный зазор, мм")] = 0.0,
+) -> dict[str, Any]:
+    import json
+    from engenio.build.imported import NAME_RE, imported_names
+    from engenio.io.step_review import check_assembly, review_bodies
+
+    def run():
+        root, base, meta, source, digest, _ = _step_source(project, model)
+        assembly = meta.get("assembly_id")
+        if not assembly or "file_digest" not in meta:
+            raise ValueError("Выберите сборку STEP.")
+        names = {}
+        for name in imported_names(root):
+            path = (base / name / "meta.json").resolve()
+            if not path.is_relative_to(root) or not NAME_RE.fullmatch(name):
+                continue
+            try:
+                sibling = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                # Отсутствие нужного индекса обнаружит check_assembly.
+                continue
+            if not isinstance(sibling, dict) or sibling.get("assembly_id") != assembly:
+                continue
+            index = sibling["object"]["index"]
+            if (sibling.get("file_digest") != digest or type(index) is not int
+                    or index in names or not sibling.get("step")):
+                raise ValueError("Несогласованные данные сборки. Повторите импорт STEP.")
+            names[index] = name
+        return check_assembly(review_bodies(source, digest), names, clearance)
+
+    return _guard(run)
+
+
 @op("step_inspect", cli=False, mcp=False, group="чужие модели",
     isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Измерить грани STEP",
@@ -692,38 +765,14 @@ async def step_inspect(
     revision: Annotated[str, Arg(help="версия тела при выборе граней")] = "",
     peer: Annotated[str, Arg(help="вторая деталь той же сборки STEP")] = "",
 ) -> dict[str, Any]:
-    import hashlib
     import json
     from engenio.build.cache import BuildCache
-    from engenio.build.imported import NAME_RE, imported_dir
-    from engenio.io.step import _components, inspect_body
+    from engenio.build.imported import NAME_RE
+    from engenio.io.step import inspect_body
+    from engenio.io.step_review import review_bodies
 
     def run():
-        root = project_root_only(project)
-        if not NAME_RE.fullmatch(model):
-            raise ValueError("Недопустимое имя модели.")
-        base = imported_dir(root)
-        folder = base / model
-        meta_path = (folder / "meta.json").resolve()
-        if not meta_path.is_relative_to(root):
-            raise ValueError("Описание модели вне проекта.")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if not meta.get("step"):
-            raise ValueError("Выберите модель STEP.")
-        digest = meta.get("file_digest", meta["digest"])
-        if not re.fullmatch(r"[a-f0-9]{64}", digest):
-            raise ValueError("Повреждено описание STEP.")
-        if "file_digest" in meta:
-            source = base / "step.sources" / f"{digest}.step"
-            index = meta["object"]["index"]
-        else:
-            source = folder / "source.step"
-            if not source.is_file():
-                source = folder / "source.stp"
-            index = 0
-        source = source.resolve()
-        if not source.is_relative_to(root) or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
-            raise ValueError("Исходник STEP изменён. Повторите импорт.")
+        root, base, meta, source, digest, index = _step_source(project, model)
         version = f"{digest}:{index}"
         other = None
         if peer:
@@ -743,13 +792,13 @@ async def step_inspect(
         preview = first == second == -1
         if not preview and revision != version:
             raise ValueError("Модель изменилась. Откройте измерения заново.")
-        bodies = _components(source)
+        bodies = review_bodies(source, digest)
         if not 0 <= index < len(bodies):
             raise ValueError("Компонент не найден в STEP.")
         if other is not None and not 0 <= other < len(bodies):
             raise ValueError("Второй компонент не найден в STEP.")
-        data = inspect_body(bodies[index][0], first, second,
-                            bodies[other][0] if other is not None else None)
+        data = inspect_body(bodies[index], first, second,
+                            bodies[other] if other is not None else None)
         if not preview:
             return data
         with BuildCache(root / ".engenio" / "cache") as cache:

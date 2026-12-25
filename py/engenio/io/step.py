@@ -14,7 +14,7 @@ def read_step(path: str | Path):
         from OCP.TopExp import TopExp_Explorer
     except ImportError as exc:
         raise ValueError("Для STEP установите OpenCASCADE из корня Engenio: "
-                         ".venv/bin/python -m pip install 'cadquery-ocp-novtk>=7.9'") from exc
+                         ".venv/bin/python -m pip install 'cadquery-ocp-novtk>=7.9,<8'") from exc
 
     reader = STEPControl_Reader()
     if reader.ReadFile(str(path)) != IFSelect_RetDone:
@@ -132,7 +132,7 @@ def _components(path):
         from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool as Tool
     except ImportError as exc:
         raise ValueError("Для STEP установите .venv/bin/python -m pip install "
-                         "'cadquery-ocp-novtk>=7.9'") from exc
+                         "'cadquery-ocp-novtk>=7.9,<8'") from exc
 
     doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
     reader = STEPCAFControl_Reader()

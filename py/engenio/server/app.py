@@ -67,12 +67,14 @@ def create_app(project: str | Path, *, security: ServerSecurity | None = None,
     async def lifespan(_app: FastAPI):
         # Наблюдатель за файлами проекта: правка из редактора или от агента
         # видна окну без «Собрать» (см. `server.watch`).
+        from engenio.io.step_review import cache_session
         from engenio.server.watch import watch_project
 
         stop = asyncio.Event()
         watcher = asyncio.create_task(watch_project(state.project, state.hub, stop=stop))
         try:
-            yield
+            with cache_session():
+                yield
         finally:
             stop.set()
             try:
