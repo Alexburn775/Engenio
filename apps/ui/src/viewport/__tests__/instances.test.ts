@@ -108,3 +108,27 @@ describe("Групповая отрисовка деталей", () => {
     render(draws => expect(draws).toHaveLength(0));
   });
 });
+
+it("объединяет запечённые повороты и сохраняет каждую позицию", () => {
+  const { meshes, parts, instances, render } = fixture(20);
+  meshes.forEach((mesh, i) => mesh.geometry.translate(-5 * i, 0, 0).rotateZ(i * Math.PI / 10));
+  instances.rebuild(parts);
+  render(draws => {
+    expect(draws).toHaveLength(1);
+    expect(draws[0].count).toBe(20);
+    const m = new THREE.Matrix4();
+    meshes.forEach((mesh, i) => {
+      draws[0].getMatrixAt(i, m);
+      const points = mesh.geometry.attributes.position;
+      for (let j = 0; j < points.count; j++) {
+        const p = new THREE.Vector3().fromBufferAttribute(draws[0].geometry.attributes.position, j);
+        const q = new THREE.Vector3().fromBufferAttribute(points, j);
+        expect(p.applyMatrix4(m).distanceTo(q)).toBeLessThan(1e-6);
+      }
+    });
+  });
+  meshes[1].geometry.scale(1.005, 1, 1);
+  meshes[2].geometry.scale(-1, 1, 1);
+  instances.rebuild(parts);
+  render(([draw]) => expect(draw.count).toBe(18));
+});

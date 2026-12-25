@@ -4,6 +4,7 @@ import { runOp } from "../transport/client";
 
 interface Hole {
   face_index: number;
+  face_indices: number[];
   kind: "through" | "blind" | "candidate";
   diameter_mm: number;
   axial_span_mm: number;
@@ -33,12 +34,12 @@ const reasons: Record<string, string> = {
 
 export function StepHoles({ project, model, revision, faceCount, selected, pick }: {
   project: string; model: string; revision: string; faceCount: number;
-  selected: number[]; pick: (id: number) => void;
+  selected: number[]; pick: (id: number, group: number[]) => void;
 }) {
   const [edit, setEdit] = useState<Hole>();
   const [page, setPage] = useState<HolePage>();
   const hole = selected.length === 1 ? page?.items.find(
-    item => item.face_index === selected[0] && item.kind === "through") : undefined;
+    item => item.face_indices.includes(selected[0]) && item.kind === "through") : undefined;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function load(offset = 0) {
@@ -49,7 +50,8 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
       if (result.error) throw new Error(result.error);
       if (result.revision !== revision || result.face_count !== faceCount ||
         result.items.some(item => !Number.isInteger(item.face_index) ||
-          item.face_index < 0 || item.face_index >= faceCount)) {
+          item.face_index < 0 || item.face_index >= faceCount || !item.face_indices.includes(item.face_index) ||
+          item.face_indices.some(i => !Number.isInteger(i) || i < 0 || i >= faceCount))) {
         throw new Error("Геометрия изменилась. Откройте измерения заново.");
       }
       setPage(result);
@@ -73,10 +75,10 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
       {!page.items.length && <span>Внутренние цилиндры не найдены.</span>}
       <div style={{ display: "grid", gap: 4, maxHeight: 240, overflowY: "auto" }}>
         {page.items.map(item => <button key={item.face_index} disabled={busy}
-          aria-pressed={selected.includes(item.face_index)} onClick={() => pick(item.face_index)}
+          aria-pressed={item.face_indices.some(i => selected.includes(i))} onClick={() => pick(item.face_index, item.face_indices)}
           style={{ whiteSpace: "normal", height: "auto", textAlign: "left", overflowWrap: "anywhere",
-            borderColor: selected.includes(item.face_index) ? "var(--accent)" : undefined }}>
-          {kinds[item.kind]} Ø{fmt.format(item.diameter_mm)} мм · грань №{item.face_index + 1}
+            borderColor: item.face_indices.some(i => selected.includes(i)) ? "var(--accent)" : undefined }}>
+          {kinds[item.kind]} Ø{fmt.format(item.diameter_mm)} мм · {item.face_indices.length > 1 ? "грани" : "грань"} №{item.face_indices.map(i => i + 1).join(", ")}
           {item.depth_mm != null && <> · глубина {fmt.format(item.depth_mm)} мм</>}
           {item.depth_mm == null && <> · осевой размер {fmt.format(item.axial_span_mm)} мм</>}
           {item.reason && <span className="sub" style={{ display: "block" }}>{reasons[item.reason] ?? "Требуется проверка"}</span>}

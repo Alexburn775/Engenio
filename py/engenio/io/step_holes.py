@@ -24,7 +24,7 @@ def _faces(shape, kind, cast):
         explorer.Next()
 
 
-def _classify(face, surface, cylinder, neighbors, intersector, bounds, tol):
+def _classify(face, surface, cylinder, neighbors, intersector, tol):
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepClass import BRepClass_FaceClassifier
@@ -101,12 +101,9 @@ def _classify(face, surface, cylinder, neighbors, intersector, bounds, tol):
     if set(ends) != {lo, hi}:
         return "candidate", "complex_boundary"
 
-    # Проверяем весь путь вдоль оси, включая материал за торцами. Глухое
-    # отверстие имеет плоское дно, сквозное — свободный путь с обеих сторон.
-    span = max(np.linalg.norm(np.array(bounds[:3]) - origin),
-               np.linalg.norm(np.array(bounds[3:]) - origin),
-               np.linalg.norm(np.subtract(bounds[:3], bounds[3:]))) * 3 + tol
-    intersector.Perform(gp_Lin(cylinder.Axis()), -span, span)
+    # Проверяем только толщину этой стенки. За открытым торцом
+    # через воздушный промежуток может находиться другая стенка.
+    intersector.Perform(gp_Lin(cylinder.Axis()), lo - tol, hi + tol)
     if not intersector.IsDone():
         return "candidate", "axis_check_failed"
     hits = [intersector.WParameter(i) for i in range(1, intersector.NbPnt() + 1)]
@@ -121,6 +118,55 @@ def _classify(face, surface, cylinder, neighbors, intersector, bounds, tol):
     return "candidate", "ambiguous_end"
 
 
+def _joined_body(body, faces, cylinders):
+    """Объединяем только смежные грани на одной поверхности, сохраняя исходные ID."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.GeomAbs import GeomAbs_Cylinder
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopoDS import TopoDS
+
+    original = [(f, [i]) for i, f in enumerate(faces)]
+    if len(cylinders) < 2:
+        return body, original
+    # Для обычного массива независимых отверстий объединять нечего.
+    from OCP.TopAbs import TopAbs_EDGE
+    owners = {}
+    if not any(owners.setdefault(hash(edge), i) != i for i in cylinders
+               for edge in _faces(faces[i], TopAbs_EDGE, TopoDS.Edge_s)):
+        return body, original
+    try:
+        merge = ShapeUpgrade_UnifySameDomain(body, True, True, False)
+        merge.SetSafeInputMode(True)
+        merge.Build()
+        joined = merge.Shape()
+        history = merge.History()
+        if joined.IsNull() or not BRepCheck_Analyzer(joined).IsValid():
+            return body, original
+        mapped = {}
+        for i in cylinders:
+            targets = list(history.Modified(faces[i])) or [faces[i]]
+            if len(targets) != 1:
+                return body, original
+            mapped.setdefault(hash(targets[0]), []).append((targets[0], i))
+        if len(mapped) == len(cylinders):
+            return body, original
+        result = []
+        for face in _faces(joined, TopAbs_FACE, TopoDS.Face_s):
+            ids = [i for target, i in mapped.get(hash(face), []) if target.IsSame(face)]
+            if ids:
+                surf = BRepAdaptor_Surface(face)
+                if surf.GetType() != GeomAbs_Cylinder or not inner_cylinder(face, surf.Cylinder()):
+                    return body, original
+                result.append((face, ids))
+        if sorted(i for _, ids in result for i in ids) == cylinders:
+            return joined, sorted(result, key=lambda pair: pair[1][0])
+    except Exception:
+        pass  # Без однозначной карты сохраняем исходные грани для ручного выбора.
+    return body, original
+
+
 def find_holes(body, offset=0, limit=50):
     """Страница внутренних цилиндров с подтверждёнными простыми отверстиями."""
     from OCP.BRep import BRep_Tool
@@ -129,6 +175,9 @@ def find_holes(body, offset=0, limit=50):
     from OCP.BRepCheck import BRepCheck_Analyzer
     from OCP.Bnd import Bnd_Box
     from OCP.GeomAbs import GeomAbs_Cylinder
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_OUT
+    from OCP.gp import gp_Pnt
     from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
     from OCP.Precision import Precision
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
@@ -144,22 +193,33 @@ def find_holes(body, offset=0, limit=50):
     BRepBndLib.Add_s(body, box, False)
     if box.IsVoid() or box.IsOpen():
         raise ValueError("Не удалось определить границы тела.")
-    bounds = box.Get()
+
+    faces = list(_faces(body, TopAbs_FACE, TopoDS.Face_s))
+    cylinders = []
+    outer = 0
+    for i, face in enumerate(faces):
+        surf = BRepAdaptor_Surface(face)
+        if surf.GetType() == GeomAbs_Cylinder:
+            if inner_cylinder(face, surf.Cylinder()):
+                cylinders.append(i)
+            else:
+                outer += 1
+    body, groups = _joined_body(body, faces, cylinders)
     neighbors = TopTools_IndexedDataMapOfShapeListOfShape()
     TopExp.MapShapesAndAncestors_s(body, TopAbs_EDGE, TopAbs_FACE, neighbors)
     intersector = IntCurvesFace_ShapeIntersector()
     intersector.Load(body, Precision.Confusion_s())
+    classifier = BRepClass3d_SolidClassifier(body)
 
     items = []
-    total = outer = count = 0
-    for index, face in enumerate(_faces(body, TopAbs_FACE, TopoDS.Face_s)):
-        count += 1
+    total = 0
+    for face, ids in groups:
+        index = ids[0]
         surface = BRepAdaptor_Surface(face)
         if surface.GetType() != GeomAbs_Cylinder:
             continue
         cylinder = surface.Cylinder()
         if not inner_cylinder(face, cylinder):
-            outer += 1
             continue
         total += 1
         if not offset < total <= offset + limit:
@@ -169,12 +229,16 @@ def find_holes(body, offset=0, limit=50):
         lo, hi = surface.FirstVParameter(), surface.LastVParameter()
         tol = max(Precision.Confusion_s(), BRep_Tool.Tolerance_s(face)) * 2
         try:
-            kind, reason = _classify(face, surface, cylinder, neighbors, intersector, bounds, tol)
+            kind, reason = _classify(face, surface, cylinder, neighbors, intersector, tol)
+            if kind != "candidate":
+                classifier.Perform(gp_Pnt(*(origin + (lo + hi) / 2 * axis)), tol)
+                if classifier.State() != TopAbs_OUT:
+                    kind, reason = "candidate", "ambiguous_end"
         except Exception:
             # Геометрия известна, но проверка не дала достаточных оснований
             # считать её отверстием. Не выдаём предположение за результат.
             kind, reason = "candidate", "check_failed"
-        item = dict(face_index=index, kind=kind, diameter_mm=2 * cylinder.Radius(),
+        item = dict(face_index=index, face_indices=ids, kind=kind, diameter_mm=2 * cylinder.Radius(),
                     axis=axis.tolist(), axis_start_mm=(origin + lo * axis).tolist(),
                     axis_end_mm=(origin + hi * axis).tolist(), axial_span_mm=hi - lo)
         if kind != "candidate":
@@ -182,6 +246,6 @@ def find_holes(body, offset=0, limit=50):
         else:
             item["reason"] = reason
         items.append(item)
-    return dict(face_count=count, inner_cylinder_faces=total, outer_cylinder_faces=outer,
+    return dict(face_count=len(faces), cylinder_groups=total, inner_cylinder_faces=len(cylinders), outer_cylinder_faces=outer,
                 offset=offset, next_offset=offset + len(items) if offset + len(items) < total else None,
                 items=items)

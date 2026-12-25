@@ -12,6 +12,7 @@
  * факт, и через месяц надо уметь сравнить с оригиналом.
  */
 import { FileInput, PackageOpen, Ruler } from "lucide-react";
+import { StepHistory } from "./StepHistory";
 import { StepReview } from "./StepReview";
 import { StepInspector } from "./StepInspector";
 import { useEffect, useState } from "react";
@@ -85,6 +86,7 @@ export function Models() {
           </select>
         </div>
 
+        <StepHistory key={project} project={project} busy={busy} />
         {Array.from(assemblies, ([id, group]) => (
           <StepReview key={JSON.stringify([project, id, group.map(m => m.name)])}
             project={project} model={group[0]} count={group.length} busy={busy} open={setInspect} />
