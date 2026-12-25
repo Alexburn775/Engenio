@@ -249,7 +249,7 @@ def _surface(face):
     from OCP.GeomAbs import (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone,
                              GeomAbs_Sphere, GeomAbs_Torus)
     from OCP.GProp import GProp_GProps
-    from OCP.TopAbs import TopAbs_REVERSED
+    from engenio.io.step_holes import inner_cylinder
 
     props = GProp_GProps()
     BRepGProp.SurfaceProperties_s(face, props)
@@ -260,7 +260,7 @@ def _surface(face):
         info.update(kind="Плоскость", normal=surface.Plane().Axis().Direction().Coord())
     elif kind == GeomAbs_Cylinder:
         cylinder = surface.Cylinder()
-        inside = face.Orientation() == TopAbs_REVERSED
+        inside = inner_cylinder(face, cylinder)
         info.update(kind="Внутренний цилиндр" if inside else "Наружный цилиндр",
                     radius=cylinder.Radius(), axis=cylinder.Axis().Direction().Coord(),
                     axis_point=cylinder.Location().Coord())
