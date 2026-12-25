@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { StepResize } from "./StepResize";
 import { runOp } from "../transport/client";
 
 interface Hole {
@@ -34,7 +35,10 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
   project: string; model: string; revision: string; faceCount: number;
   selected: number[]; pick: (id: number) => void;
 }) {
+  const [edit, setEdit] = useState<Hole>();
   const [page, setPage] = useState<HolePage>();
+  const hole = selected.length === 1 ? page?.items.find(
+    item => item.face_index === selected[0] && item.kind === "through") : undefined;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function load(offset = 0) {
@@ -87,6 +91,9 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
           Далее
         </button>
       </div>}
+      {hole && <button disabled={busy} onClick={() => setEdit(hole)}>Изменить диаметр</button>}
+      {edit && <StepResize project={project} model={model} revision={revision}
+        face={edit.face_index} diameter={edit.diameter_mm} close={() => setEdit(undefined)} />}
       {busy && <span>Анализирую…</span>}
     </>}
   </section>;
