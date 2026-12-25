@@ -34,9 +34,20 @@ const reasons: Record<string, string> = {
 
 export function StepHoles({ project, model, revision, faceCount, selected, pick }: {
   project: string; model: string; revision: string; faceCount: number;
-  selected: number[]; pick: (id: number, group: number[]) => void;
+  selected: number[]; pick: (id: number | null, group: number[]) => void;
 }) {
-  const [edit, setEdit] = useState<{ hole: Hole; action: "resize" | "remove" }>();
+  const [edit, setEdit] = useState<{ hole: Hole; batch?: Hole[]; action: "resize" | "remove" }>();
+  const [batch, setBatch] = useState<Hole[]>();
+  function choose(rows?: Hole[]) {
+    setBatch(rows);
+    pick(null, rows?.flatMap(row => row.face_indices) ?? []);
+  }
+  const inBatch = (row: Hole) => batch?.some(h => h.face_index === row.face_index);
+  const active = (row: Hole) => batch ? !!inBatch(row) : row.face_indices.some(i => selected.includes(i));
+  function select(row: Hole) {
+    if (!batch) return pick(row.face_index, row.face_indices);
+    choose(inBatch(row) ? batch.filter(h => h.face_index !== row.face_index) : [...batch, row]);
+  }
   const [page, setPage] = useState<HolePage>();
   const hole = selected.length === 1 ? page?.items.find(
     item => item.face_indices.includes(selected[0]) && item.kind !== "candidate") : undefined;
@@ -72,13 +83,25 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
       <strong>Отверстия STEP</strong>
       <span>Внутренних цилиндрических граней · {page.inner_cylinder_faces}</span>
       <span className="sub">Сложные отверстия могут быть пропущены. Назначение элемента неизвестно.</span>
+      {batch ? <>
+        <strong>Выбрано отверстий · {batch.length} из 100</strong>
+        <span>Отметьте сквозные отверстия в списке. Выбор сохраняется между страницами.</span>
+        <button disabled={busy || batch.length >= 100} onClick={() => choose([...batch,
+          ...page.items.filter(row => row.kind === "through" && !inBatch(row))].slice(0, 100))}>
+          Выбрать сквозные на странице (до 100)
+        </button>
+        <button disabled={busy || batch.length < 2}
+          onClick={() => setEdit({ hole: batch[0], batch, action: "resize" })}>Изменить диаметр группы</button>
+        <button onClick={() => choose()}>Выйти из группового выбора</button>
+      </> : !!page.items.length && <button onClick={() => choose([])}>Выбрать несколько отверстий</button>}
       {!page.items.length && <span>Внутренние цилиндры не найдены.</span>}
       <div style={{ display: "grid", gap: 4, maxHeight: 240, overflowY: "auto" }}>
-        {page.items.map(item => <button key={item.face_index} disabled={busy}
-          aria-pressed={item.face_indices.some(i => selected.includes(i))} onClick={() => pick(item.face_index, item.face_indices)}
+        {page.items.map(item => <button key={item.face_index} disabled={busy || !!batch &&
+          (item.kind !== "through" || batch.length >= 100 && !inBatch(item))}
+          aria-pressed={active(item)} onClick={() => select(item)}
           style={{ whiteSpace: "normal", height: "auto", textAlign: "left", overflowWrap: "anywhere",
-            borderColor: item.face_indices.some(i => selected.includes(i)) ? "var(--accent)" : undefined }}>
-          {kinds[item.kind]} Ø{fmt.format(item.diameter_mm)} мм · {item.face_indices.length > 1 ? "грани" : "грань"} №{item.face_indices.map(i => i + 1).join(", ")}
+            borderColor: active(item) ? "var(--accent)" : undefined }}>
+          {batch && active(item) && "✓ "}{kinds[item.kind]} Ø{fmt.format(item.diameter_mm)} мм · {item.face_indices.length > 1 ? "грани" : "грань"} №{item.face_indices.map(i => i + 1).join(", ")}
           {item.depth_mm != null && <> · глубина {fmt.format(item.depth_mm)} мм</>}
           {item.depth_mm == null && <> · осевой размер {fmt.format(item.axial_span_mm)} мм</>}
           {item.reason && <span className="sub" style={{ display: "block" }}>{reasons[item.reason] ?? "Требуется проверка"}</span>}
@@ -93,12 +116,12 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
           Далее
         </button>
       </div>}
-      {hole?.kind === "through" && <button disabled={busy}
+      {!batch && hole?.kind === "through" && <button disabled={busy}
         onClick={() => setEdit({ hole, action: "resize" })}>Изменить диаметр</button>}
-      {hole && <button disabled={busy}
+      {!batch && hole && <button disabled={busy}
         onClick={() => setEdit({ hole, action: "remove" })}>Убрать отверстие</button>}
       {edit && <StepResize project={project} model={model} revision={revision}
-        face={edit.hole.face_index} diameter={edit.hole.diameter_mm} action={edit.action} close={() => setEdit(undefined)} />}
+        batch={edit.batch} face={edit.hole.face_index} diameter={edit.hole.diameter_mm} action={edit.action} close={() => setEdit(undefined)} />}
       {busy && <span>Анализирую…</span>}
     </>}
   </section>;

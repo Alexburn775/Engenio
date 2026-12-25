@@ -141,7 +141,7 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
           </>}
           {!peer && revision && <StepHoles key={revision} project={project} model={model}
             revision={revision} faceCount={data.faces.length} selected={ids}
-            pick={(id, faces) => { setGroup(faces); setIds([id]); setPair(undefined); setFailure(""); }} />}
+            pick={(id, faces) => { setGroup(faces); setIds(id == null ? [] : [id]); setPair(undefined); setFailure(""); }} />}
           {ids.map((n) => <FaceCard key={n} face={data.faces[n]} id={n}
             label={peer ? (data.faces[n].owner ? peer : model) : undefined} />)}
           {failure && <div className="alert">{failure}</div>}
