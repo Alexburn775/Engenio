@@ -30,14 +30,51 @@ function keyOf(mesh: Part): string {
     m.metalness, m.roughness, m.side, m.depthTest, m.depthWrite, m.emissiveIntensity, mesh.castShadow, mesh.receiveShadow, mesh.renderOrder];
   for (let i = 1; i < 9; i++) {
     const j = Math.floor(p.count * i / 9);
-    parts.push(Math.round(p.getX(j) - p.getX(0)), Math.round(p.getY(j) - p.getY(0)),
-      Math.round(p.getZ(j) - p.getZ(0)),
-      idx.getX(Math.floor(idx.count * i / 9)));
+    parts.push(Math.round(Math.hypot(p.getX(j) - p.getX(0), p.getY(j) - p.getY(0),
+      p.getZ(j) - p.getZ(0))), idx.getX(Math.floor(idx.count * i / 9)));
   }
   return parts.join("|");
 }
 
-function translation(a: Part, b: Part): THREE.Matrix4 | null {
+// Для GLB с запечённым поворотом выбираем устойчивый базис по трём
+// соответствующим вершинам. Проверяем всю сетку, включая индексы.
+// Отражение, масштабирование и вырожденный базис не допускаются.
+function rotation(a: Part, b: Part): THREE.Matrix4 | null {
+  const x = a.geometry.getAttribute("position"), y = b.geometry.getAttribute("position");
+  const point = (p: typeof x, i: number) => new THREE.Vector3().fromBufferAttribute(p, i);
+  const origin = point(x, 0), v = new THREE.Vector3(), cross = new THREE.Vector3();
+  let j = 0, k = 0, span = 0, height = 0;
+  for (let i = 1; i < x.count; i++) {
+    const d = v.fromBufferAttribute(x, i).distanceToSquared(origin);
+    if (d > span) { span = d; j = i; }
+  }
+  const axis = point(x, j).sub(origin).normalize();
+  for (let i = 1; i < x.count; i++) {
+    const d = cross.crossVectors(axis, v.fromBufferAttribute(x, i).sub(origin)).lengthSq();
+    if (d > height) { height = d; k = i; }
+  }
+  if (!span || height < span * 1e-12) return null;
+  function basis(p: typeof x) {
+    const o = point(p, 0), u = point(p, j).sub(o).normalize();
+    const w = u.clone().cross(point(p, k).sub(o)).normalize();
+    return new THREE.Matrix4().makeBasis(u, w.clone().cross(u), w).setPosition(o);
+  }
+  const matrix = basis(y).multiply(basis(x).invert());
+  const e = matrix.elements;
+  if (Math.abs(matrix.determinant() - 1) > 1e-8 ||
+      Math.max(Math.abs(1 - e[0]), Math.abs(1 - e[5]), Math.abs(1 - e[10])) < 1e-10) return null;
+  for (let i = 0; i < 16; i++) e[i] = Math.fround(e[i]);
+  // Допуск только для отрисовки. Измерения и выбор используют исходные GLB.
+  const eps = Math.min(1e-5, Math.sqrt(span) * 2e-7);
+  for (let i = 0; i < x.count; i++) {
+    v.fromBufferAttribute(x, i).applyMatrix4(matrix);
+    if (!(Math.abs(v.x - y.getX(i)) <= eps && Math.abs(v.y - y.getY(i)) <= eps &&
+          Math.abs(v.z - y.getZ(i)) <= eps)) return null;
+  }
+  return matrix;
+}
+
+function placement(a: Part, b: Part): THREE.Matrix4 | null {
   const x = a.geometry, y = b.geometry;
   const ia = x.index!.array, ib = y.index!.array;
   for (let i = 0; i < ia.length; i++) if (ia[i] !== ib[i]) return null;
@@ -48,7 +85,7 @@ function translation(a: Part, b: Part): THREE.Matrix4 | null {
   const dz = Math.fround(pb[2] - pa[2]);
   for (let i = 0; i < pa.length; i += 3) {
     if (Math.fround(pa[i] + dx) !== pb[i] || Math.fround(pa[i + 1] + dy) !== pb[i + 1] ||
-        Math.fround(pa[i + 2] + dz) !== pb[i + 2]) return null;
+        Math.fround(pa[i + 2] + dz) !== pb[i + 2]) return rotation(a, b);
   }
   return new THREE.Matrix4().makeTranslation(dx, dy, dz);
 }
@@ -69,7 +106,7 @@ export class PartInstances {
       const candidates = groups.get(key) ?? [];
       let added = false;
       for (const members of candidates) {
-        const offset = translation(members[0].mesh, mesh);
+        const offset = placement(members[0].mesh, mesh);
         if (!offset) continue;
         members.push({ root, mesh, offset });
         added = true;

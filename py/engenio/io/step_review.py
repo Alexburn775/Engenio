@@ -1,4 +1,4 @@
-"""Проверка исходной сборки и кэш последнего STEP для дочерних процессов."""
+"""Проверка исходной сборки и кэш нескольких STEP для дочерних процессов."""
 import hashlib
 import io
 import math
@@ -11,6 +11,8 @@ from engenio.io.step import _body_relation, _components
 
 _directory = None
 _MAX_BYTES = 64 * 1024 * 1024
+_MAX_FILES = 8
+_MAX_TOTAL = 128 * 1024 * 1024
 _LIMIT = 500
 
 
@@ -40,7 +42,10 @@ def _restore(path, key):
         if stream.read(32) != key:
             return None
         checksum = stream.read(32)
-        data = stream.read(_MAX_BYTES + 1)
+        size = os.fstat(stream.fileno()).st_size - 64
+        if not 0 < size <= _MAX_BYTES:
+            return None
+        data = stream.read(size)
     if len(data) > _MAX_BYTES or hashlib.sha256(data).digest() != checksum:
         return None
     shape = TopoDS_Shape()
@@ -79,15 +84,33 @@ def _save(path, key, bodies):
             temp.unlink(missing_ok=True)
 
 
+def _evict(directory):
+    """Частный каталог сессии. Параллельное вытеснение допустимо."""
+    entries = []
+    for path in directory.glob("*.brep"):
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        entries.append((st.st_mtime_ns, path, st.st_size))
+    total = 0
+    for i, (_, path, size) in enumerate(sorted(entries, reverse=True)):
+        if i >= _MAX_FILES or total + size > _MAX_TOTAL:
+            path.unlink(missing_ok=True)
+        else:
+            total += size
+
+
 def review_bodies(source, digest):
     """Вызывается после проверки SHA-256 исходника, до триангуляции."""
     if _directory is None:
         return [item[0] for item in _components(source)]
-    path = _directory / "last.brep"
     key = bytes.fromhex(digest)
+    path = _directory / (key.hex() + ".brep")
     try:
         cached = _restore(path, key)
         if cached:
+            os.utime(path, None)
             return cached
     except Exception:
         pass  # Повреждение кэша или несовместимый BinTools не мешают чтению STEP.
@@ -96,6 +119,7 @@ def review_bodies(source, digest):
         raise ValueError("Исходник STEP изменён во время чтения.")
     try:
         _save(path, key, bodies)
+        _evict(_directory)
     except Exception:
         pass
     return bodies
@@ -122,14 +146,18 @@ def _candidates(bodies, margin):
                 yield i, j
 
 
-def check_assembly(bodies, names, clearance):
+def check_assembly(bodies, names, clearance, tolerance_mm3=0.0):
     from OCP.Precision import Precision
 
+    if not math.isfinite(tolerance_mm3) or tolerance_mm3 < 0:
+        raise ValueError("Допуск объёма должен быть конечным и неотрицательным.")
     if not math.isfinite(clearance) or clearance < 0:
         raise ValueError("Укажите конечный неотрицательный зазор в мм.")
     if len(bodies) < 2 or set(names) != set(range(len(bodies))):
         raise ValueError("Состав сборки неполный. Повторите импорт STEP.")
     counts = dict(overlap=0, error=0, gap=0, contact=0)
+    if tolerance_mm3:
+        counts["within"] = 0
     rows = {kind: [] for kind in counts}
     exact = 0
     for i, j in _candidates(bodies, clearance + Precision.Confusion_s()):
@@ -143,9 +171,11 @@ def check_assembly(bodies, names, clearance):
             kind, value = "error", None
         if kind == "gap" and value > clearance:
             continue
+        if kind == "overlap" and value <= tolerance_mm3:
+            kind = "within"
         counts[kind] += 1
         if len(rows[kind]) < _LIMIT:
             rows[kind].append(dict(model=names[i], peer=names[j], kind=kind, value=value))
     n = len(bodies)
-    return dict(total=n * (n - 1) // 2, exact=exact, counts=counts,
+    return dict(total=n * (n - 1) // 2, exact=exact, tolerance_mm3=tolerance_mm3, counts=counts,
                 pairs=[row for group in rows.values() for row in group][:_LIMIT])

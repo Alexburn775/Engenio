@@ -76,7 +76,7 @@ class StepReviewTests(unittest.TestCase):
             for a, b in zip(first, second, strict=True):
                 self.assertEqual(inspect_body(a)["faces"], inspect_body(b)["faces"])
                 self.assertEqual(inspect_body(a, 0, 1), inspect_body(b, 0, 1))
-            path = review._directory / "last.brep"
+            path = review._directory / (digest + ".brep")
             path.write_bytes(path.read_bytes()[:-10])
             self.assertEqual(len(review.review_bodies(source, digest)), 5)
         self.assertFalse(path.exists())
@@ -101,3 +101,30 @@ class StepReviewTests(unittest.TestCase):
             self.assertIn("неполный", asyncio.run(step_assembly_check(folder, "A"))["error"])
             source.write_bytes(b"changed")
             self.assertIn("изменён", asyncio.run(step_assembly_check(folder, "A"))["error"])
+
+    def test_volume_tolerance(self):
+        for limit in (-1., float("inf"), float("nan")):
+            self.assertRaises(ValueError, review.check_assembly, self.bodies, self.names, 0, limit)
+        with patch.object(review, "_body_relation", return_value=dict(kind="overlap", value=0.00005)):
+            report = review.check_assembly(self.bodies, self.names, 0, 0.00005)
+            self.assertEqual(report["counts"]["within"], 2)
+            self.assertEqual(report["counts"]["overlap"], 0)
+            self.assertEqual(report["pairs"][0]["value"], 0.00005)
+            self.assertEqual(review.check_assembly(self.bodies, self.names, 0)["counts"]["overlap"], 2)
+
+    def test_cache_alternation_and_eviction(self):
+        with tempfile.TemporaryDirectory() as folder, review.cache_session():
+            sources = []
+            for n in range(3):
+                root = Path(folder) / str(n)
+                root.mkdir()
+                self.bodies = self.bodies[1:]
+                sources.append(self.project(root))
+            with patch.object(review, "_MAX_FILES", 2), patch.object(
+                    review, "_components", wraps=review._components) as parse:
+                for i in [0, 1, 0, 1]:
+                    review.review_bodies(*sources[i])
+                self.assertEqual(parse.call_count, 2)
+                review.review_bodies(*sources[2])
+                self.assertEqual(len(list(review._directory.glob("*.brep"))), 2)
+                self.assertFalse((review._directory / (sources[0][1] + ".brep")).exists())

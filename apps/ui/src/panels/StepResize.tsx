@@ -8,6 +8,7 @@ interface Preview {
   url: string;
   preview_id: string;
   new_mm: number;
+  wall_mm: number;
   result_face: number;
   volume_change_mm3: number;
   data: StepData;
@@ -26,11 +27,14 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
   const dialog = useRef<HTMLDialogElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [input, setInput] = useState("");
+  const [minimum, setMinimum] = useState("0,5");
   const [preview, setPreview] = useState<Preview>();
   const [saved, setSaved] = useState<Saved>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const target = Number(input.trim().replace(",", "."));
+  const min_wall_mm = Number(minimum.trim().replace(",", "."));
+  const wallValid = /^\d+(?:[.,]\d+)?$/.test(minimum.trim()) && Number.isFinite(min_wall_mm);
   const valid = /^\d+(?:[.,]\d+)?$/.test(input.trim()) && Number.isFinite(target)
     && target > 0 && Math.abs(target - diameter) >= 1e-6;
 
@@ -55,7 +59,7 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
     setBusy(true);
     setError("");
     try {
-      const args = { project, model, revision, face_index: face, diameter_mm: target };
+      const args = { project, model, revision, face_index: face, diameter_mm: target, min_wall_mm };
       if (saved) {
         await operation("step_resize_undo", { project, model: saved.copy, undo_id: saved.undo_id });
         setSaved(undefined);
@@ -103,14 +107,23 @@ export function StepResize({ project, model, revision, face, diameter, close }: 
             }} />
         </label>
         {input && !valid && <span>Введите другой положительный диаметр.</span>}
+        <label>Минимальная стенка, мм
+          <input className="field" style={{ width: "100%" }} inputMode="decimal" value={minimum}
+            disabled={busy || !!saved} aria-invalid={!wallValid} onChange={(e) => {
+              setMinimum(e.target.value); setPreview(undefined); setError("");
+            }} />
+        </label>
+        {!wallValid && <span>Введите число от 0.</span>}
+        <p>Проверяется расстояние до несмежных поверхностей. Подберите порог под технологию изготовления.</p>
         {preview && <section className="cad-result">
           <b>Ø {preview.new_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</b>
+          <span>До ближайшей несмежной грани {preview.wall_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 6 })} мм</span>
           Изменение объёма {preview.volume_change_mm3.toLocaleString("ru-RU")} мм³
         </section>}
         <p>Сохраняется отдельная деталь в «Моделях». Исходная сборка и объекты на столе останутся без изменений.</p>
         {saved && <div style={{ overflowWrap: "anywhere" }}>Копия сохранена в {saved.path}</div>}
         {error && <div role="alert" className="alert">{error}</div>}
-        <button disabled={!valid || busy} onClick={() => void act()}>
+        <button disabled={!valid || !wallValid || busy} onClick={() => void act()}>
           {busy ? "Выполняю…" : saved ? "Отменить сохранение" : preview ? "Сохранить копию STEP" : "Предпросмотр"}
         </button>
       </aside>

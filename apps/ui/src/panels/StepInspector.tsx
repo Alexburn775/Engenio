@@ -42,6 +42,7 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
   const canvas = useRef<HTMLCanvasElement>(null);
   const view = useRef<ReturnType<typeof mountStep> | null>(null);
   const [data, setData] = useState<StepData & { revision: string }>();
+  const [group, setGroup] = useState<number[]>([]);
   const [ids, setIds] = useState<number[]>([]);
   const [pair, setPair] = useState<Pair>();
   const [problem, setProblem] = useState("");
@@ -69,6 +70,7 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
       view.current = mountStep(canvas.current!, geometry, (id) => {
         setPair(undefined);
         setFailure("");
+        setGroup([]);
         setIds((old) => old.includes(id) ? old.filter((n) => n !== id) : old.length === 2 ? [id] : [...old, id]);
       });
       setData({ ...geometry, revision: result.revision });
@@ -82,8 +84,8 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
   }, [project, model, peer]);
 
   useEffect(() => {
-    view.current?.update(ids, ids.length ? pair?.points : data?.relation?.points);
-  }, [ids, pair, data]);
+    view.current?.update(ids, ids.length ? pair?.points : data?.relation?.points, group);
+  }, [ids, pair, data, group]);
 
   useEffect(() => {
     if (ids.length !== 2 || !revision) return;
@@ -110,7 +112,7 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
         <strong>Исходная геометрия STEP</strong>
         {(peers.length > 0 || peer) && <label>Сравнить с деталью
           <select className="field" style={{ width: "100%" }} value={peer} onChange={(e) => {
-            setIds([]); setPair(undefined); setData(undefined); setProblem(""); setFailure("");
+            setGroup([]); setIds([]); setPair(undefined); setData(undefined); setProblem(""); setFailure("");
             choose(e.target.value);
           }}>
             <option value="">Только {model}</option>
@@ -129,7 +131,7 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
           <p>Поверните деталь мышью. Колесо меняет масштаб. Выберите одну грань для размеров или две для расстояния.</p>
           {!peer && revision && <StepHoles key={revision} project={project} model={model}
             revision={revision} faceCount={data.faces.length} selected={ids}
-            pick={(id) => { setIds([id]); setPair(undefined); setFailure(""); }} />}
+            pick={(id, faces) => { setGroup(faces); setIds([id]); setPair(undefined); setFailure(""); }} />}
           {ids.map((n) => <FaceCard key={n} face={data.faces[n]} id={n}
             label={peer ? (data.faces[n].owner ? peer : model) : undefined} />)}
           {failure && <div className="alert">{failure}</div>}
@@ -141,7 +143,7 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
             {pair.angle != null && <span>Угол между {pair.angle_kind} · {fmt(pair.angle)}°</span>}
           </section>}
           <button disabled={!ids.length} onClick={() => {
-            setIds([]); setPair(undefined); setFailure("");
+            setGroup([]); setIds([]); setPair(undefined); setFailure("");
           }}>Сбросить выбор</button>
         </>}
       </aside>

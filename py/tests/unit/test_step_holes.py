@@ -182,3 +182,76 @@ class StepHolesTests(unittest.TestCase):
             self.assertTrue((root / result["path"] / "source.step").exists())
             self.assertFalse((root / saved["path"]).exists())
             self.assertEqual(source.read_bytes(), original)
+            from engenio.tools.ops_models import step_resize_history, step_resize_redo
+            self.assertTrue(asyncio.run(step_resize_history(folder))["items"][0]["undone"])
+            dest = imported.parent / copy
+            dest.mkdir()
+            self.assertIn("error", asyncio.run(step_resize_redo(*undo)))
+            dest.rmdir()
+            self.assertEqual(asyncio.run(step_resize_redo(*undo))["copy"], copy)
+            self.assertFalse(asyncio.run(step_resize_history(folder))["items"][0]["undone"])
+            (dest / "result.stl").write_bytes(b"modified")
+            self.assertEqual(asyncio.run(step_resize_history(folder))["unavailable"], [copy])
+            self.assertIn("error", asyncio.run(step_resize_undo(*undo)))
+
+    def test_split_cylinder_step_roundtrip(self):
+        import math
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+        from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+        from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+        from engenio.io.step import _components
+        from engenio.io.step_resize import resize_hole
+
+        part = self.box
+        for sign in (-1, 1):
+            axis = gp_Ax2(gp_Pnt(10, 10, -1), gp_Dir(0, 0, 1), gp_Dir(sign, 0, 0))
+            part = self.cut(part, BRepPrimAPI_MakeCylinder(axis, 2., 12., math.pi).Shape())
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "split.step"
+            writer = STEPControl_Writer()
+            writer.Transfer(part, STEPControl_AsIs)
+            writer.Write(str(source))
+            body = _components(source)[0][0]
+            row, = find_holes(body)["items"]
+            self.assertEqual(row["kind"], "through")
+            self.assertEqual(len(row["face_indices"]), 2)
+            for i, d in zip(row["face_indices"], (3., 6.)):
+                _, stats = resize_hole(body, i, d, Path(folder) / "copy.step")
+                self.assertAlmostEqual(stats["wall_mm"], 10 - d / 2)
+
+    def test_two_walls(self):
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        from OCP.gp import gp_Pnt
+        from engenio.io.step_resize import resize_hole
+
+        def block(z, width, height):
+            return BRepPrimAPI_MakeBox(gp_Pnt(0, 0, z), width, 30, height).Shape()
+
+        body = BRepAlgoAPI_Fuse(block(0, 30, 4), block(4, 3, 12)).Shape()
+        body = BRepAlgoAPI_Fuse(body, block(16, 30, 4)).Shape()
+        for z, count in ((15, 1), (-1, 2)):
+            part = self.cut(body, self.pin(z=z, height=22-z))
+            rows = find_holes(part)["items"]
+            self.assertEqual(len(rows), count)
+            for row in rows:
+                self.assertEqual(row["kind"], "through")
+                self.assertAlmostEqual(row["depth_mm"], 4)
+            with tempfile.TemporaryDirectory() as folder:
+                edited, _ = resize_hole(part, rows[0]["face_index"], 6., Path(folder) / "part.step")
+                diameters = sorted(round(r["diameter_mm"], 6) for r in find_holes(edited)["items"])
+                self.assertEqual(diameters, [4., 6.] if count == 2 else [6.])
+
+    def test_wall_limit(self):
+        from engenio.io.step_resize import resize_hole
+
+        part = self.cut(self.box, self.pin(x=3.05))
+        idx = find_holes(part)["items"][0]["face_index"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "copy.step"
+            with self.assertRaisesRegex(ValueError, "0.05"):
+                resize_hole(part, idx, 6., path)
+            _, stats = resize_hole(part, idx, 6., path, 0.04)
+            self.assertAlmostEqual(stats["wall_mm"], 0.05)
+            for limit in (-1., float("nan"), float("inf")):
+                self.assertRaises(ValueError, resize_hole, part, idx, 6., path, limit)

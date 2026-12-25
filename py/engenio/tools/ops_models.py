@@ -124,8 +124,12 @@ def _store_model(root: Path, chosen: str, *, source: Path | None, mesh, meta_ext
         (staging / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        if "step_resize" in meta_extra:
+            (staging / ".resize-stamp").write_text(_copy_stamp(staging), encoding="ascii")
+            if folder.exists() or folder.is_symlink():
+                raise ValueError("Имя копии занято.")
         retired = None
-        if folder.exists():
+        if "step_resize" not in meta_extra and folder.exists():
             retired = folder.with_name(f".{chosen}.прежний")
             shutil.rmtree(retired, ignore_errors=True)
             folder.rename(retired)
@@ -721,6 +725,7 @@ async def step_assembly_check(
     project: Project,
     model: Annotated[str, Arg(help="компонент сборки STEP")],
     clearance: Annotated[float, Arg(help="максимальный зазор, мм")] = 0.0,
+    tolerance_mm3: Annotated[float, Arg(help="допуск объёма пересечения пары, мм³")] = 0.0,
 ) -> dict[str, Any]:
     import json
     from engenio.build.imported import NAME_RE, imported_names
@@ -748,7 +753,7 @@ async def step_assembly_check(
                     or index in names or not sibling.get("step")):
                 raise ValueError("Несогласованные данные сборки. Повторите импорт STEP.")
             names[index] = name
-        return check_assembly(review_bodies(source, digest), names, clearance)
+        return check_assembly(review_bodies(source, digest), names, clearance, tolerance_mm3)
 
     return _guard(run)
 
@@ -758,12 +763,12 @@ async def step_assembly_check(
     title="Распознать отверстия STEP",
     summary="Геометрия простых сквозных и глухих отверстий исходного STEP, "
             "а также неоднозначные внутренние цилиндры. Размеры в мм, "
-            "индексы граней с нуля, назначение не определяется. Результат постраничный.")
+            "face_indices содержит индексы исходных граней с нуля, назначение не определяется. Результат постраничный.")
 async def step_holes(
     project: Project,
     model: Annotated[str, Arg(help="имя импортированной модели STEP")],
-    offset: Annotated[int, Arg(help="пропустить столько внутренних цилиндрических граней")] = 0,
-    limit: Annotated[int, Arg(help="максимум граней в ответе, от 1 до 100")] = 50,
+    offset: Annotated[int, Arg(help="пропустить столько групп цилиндрических граней")] = 0,
+    limit: Annotated[int, Arg(help="максимум групп в ответе, от 1 до 100")] = 50,
     revision: Annotated[str, Arg(help="версия тела из предыдущего ответа при продолжении анализа")] = "",
 ) -> dict[str, Any]:
     from engenio.io.step_holes import find_holes
@@ -849,7 +854,7 @@ def _copy_stamp(folder):
     import hashlib
 
     names = {"source.step", "meta.json", "result.stl"}
-    if {p.name for p in folder.iterdir()} != names:
+    if {p.name for p in folder.iterdir()} - {".resize-stamp"} != names:
         raise ValueError("Состав копии изменился.")
     stamp = hashlib.sha256()
     for name in sorted(names):
@@ -857,6 +862,9 @@ def _copy_stamp(folder):
         if path.is_symlink() or not path.is_file():
             raise ValueError("Файлы копии изменились.")
         stamp.update(hashlib.sha256(path.read_bytes()).digest())
+    receipt = folder / ".resize-stamp"
+    if receipt.is_symlink() or (receipt.exists() and receipt.read_text(encoding="ascii") != stamp.hexdigest()):
+        raise ValueError("Копия изменилась после сохранения.")
     return stamp.hexdigest()
 
 
@@ -873,6 +881,7 @@ async def step_resize_hole(
     face_index: Annotated[int, Arg(help="индекс сквозного отверстия из step_holes с нуля")],
     diameter_mm: Annotated[float, Arg(help="новый диаметр, мм")],
     preview_id: Annotated[str, Arg(help="для сохранения после подтверждения")] = "",
+    min_wall_mm: Annotated[float, Arg(help="минимум до несмежных поверхностей, мм")] = 0.5,
 ) -> dict[str, Any]:
     import hashlib
     import json
@@ -894,9 +903,9 @@ async def step_resize_hole(
         with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as temp:
             output = Path(temp.name)
         try:
-            body, stats = resize_hole(bodies[index], face_index, float(diameter_mm), output)
+            body, stats = resize_hole(bodies[index], face_index, float(diameter_mm), output, min_wall_mm)
             data = json.dumps(inspect_body(body), allow_nan=False, separators=(",", ":")).encode()
-            params = [model, revision, face_index, float(diameter_mm)]
+            params = [model, revision, face_index, float(diameter_mm), float(min_wall_mm)]
             token = hashlib.sha256(json.dumps(params).encode() + data).hexdigest()
             if not preview_id:
                 with BuildCache(root / ".engenio" / "cache") as cache:
@@ -931,7 +940,6 @@ async def step_resize_undo(
     model: Annotated[str, Arg(help="имя копии из поля copy")],
     undo_id: Annotated[str, Arg(help="undo_id операции сохранения")],
 ) -> dict[str, Any]:
-    from uuid import uuid4
     from engenio.build.imported import used_by
 
     def run():
@@ -941,8 +949,79 @@ async def step_resize_undo(
                 or not re.fullmatch(r".+_edit_[0-9a-f]{12}", model)
                 or _copy_stamp(folder) != undo_id or used_by(root, model)):
             raise ValueError("Копия изменена или используется в проекте. Отмена невозможна.")
-        target = base / (".undo-" + uuid4().hex)
+        target = base / (".undo-" + model)
+        if target.exists() or target.is_symlink():
+            raise ValueError("Архив копии уже существует.")
+        receipt = folder / ".resize-stamp"
+        if not receipt.exists():
+            receipt.write_text(undo_id, encoding="ascii")
         folder.rename(target)
         return dict(path=str(target.relative_to(root)), report="Копия убрана из списка моделей.")
+
+    return _guard(run)
+
+
+def _resize_record(folder, model):
+    import json
+    from engenio.build.imported import NAME_RE
+
+    if (not NAME_RE.fullmatch(model) or not re.fullmatch(r".+_edit_[0-9a-f]{12}", model)
+            or folder.is_symlink() or not (folder / ".resize-stamp").is_file()):
+        raise ValueError("Неизвестная операция STEP.")
+    stamp = _copy_stamp(folder)
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    edit = meta["step_resize"]
+    if meta["name"] != model:
+        raise ValueError("Имя копии изменилось.")
+    return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+                old_mm=edit["old_mm"], new_mm=edit["new_mm"], face_index=edit["face_index"])
+
+
+@op("step_resize_history", cli_name="step-resize-history", group="чужие модели",
+    isolate=True, title="История правок STEP",
+    summary="Сохранённые и отменённые изменения диаметра в проекте.")
+async def step_resize_history(project: Project) -> dict[str, Any]:
+    from engenio.build.imported import imported_dir
+
+    def run():
+        base = imported_dir(project_root_only(project))
+        if base.is_symlink():
+            raise ValueError("Недопустимый каталог моделей.")
+        items = []
+        unavailable = []
+        for folder in base.glob("*_edit_*"):
+            model = folder.name.removeprefix(".undo-")
+            if folder.is_symlink() or not (folder / ".resize-stamp").is_file():
+                continue
+            try:
+                items.append(dict(_resize_record(folder, model), undone=folder.name != model))
+            except (ValueError, KeyError, TypeError, OSError):
+                unavailable.append(model)
+        items.sort(key=lambda row: row["time"], reverse=True)
+        return dict(items=items, unavailable=unavailable, report=f"Правок STEP в истории — {len(items)}.")
+
+    return _guard(run)
+
+
+@op("step_resize_redo", cli_name="step-resize-redo", group="чужие модели",
+    danger="mutates", isolate=True, title="Вернуть STEP-копию",
+    summary="Восстановить сохранённую версию STEP без перезаписи других моделей.")
+async def step_resize_redo(
+    project: Project,
+    model: Annotated[str, Arg(help="имя отменённой копии")],
+    undo_id: Annotated[str, Arg(help="идентификатор из step_resize_history")],
+) -> dict[str, Any]:
+    from engenio.build.imported import imported_dir
+
+    def run():
+        base = imported_dir(project_root_only(project))
+        folder = base / (".undo-" + model)
+        target = base / model
+        if base.is_symlink() or _resize_record(folder, model)["undo_id"] != undo_id:
+            raise ValueError("Архив копии изменён.")
+        if target.exists() or target.is_symlink():
+            raise ValueError("Имя копии уже занято.")
+        folder.rename(target)
+        return dict(copy=model, undo_id=undo_id, report=f"Копия {model} восстановлена.")
 
     return _guard(run)

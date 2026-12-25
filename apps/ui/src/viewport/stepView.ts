@@ -73,10 +73,11 @@ export function mountStep(canvas: HTMLCanvasElement, data: StepData, pick: (id: 
   controls.addEventListener("change", draw);
   let hover = -1;
   let selected: number[] = [];
+  let group = new Set<number>();
   function paint(id: number) {
     if (id < 0) return;
     const start = id ? data.faces[id - 1].end : 0;
-    const color = new THREE.Color(selected[0] === id ? 0x47baff : selected[1] === id ? 0xffac42
+    const color = new THREE.Color(selected[0] === id || group.has(id) ? 0x47baff : selected[1] === id ? 0xffac42
       : hover === id ? 0x78efdc : data.faces[id].owner ? 0xb9a892 : 0x99acbf);
     for (let i = start * 3; i < data.faces[id].end * 3; i++) colors.setXYZ(i, color.r, color.g, color.b);
     colors.needsUpdate = true;
@@ -121,10 +122,11 @@ export function mountStep(canvas: HTMLCanvasElement, data: StepData, pick: (id: 
   };
   return {
     reset,
-    update(ids: number[], points?: Point3[]) {
-      const old = selected;
+    update(ids: number[], points?: Point3[], faces: number[] = []) {
+      const old = [...selected, ...group];
+      group = new Set(faces);
       selected = ids;
-      [...old, ...ids].forEach(paint);
+      [...old, ...ids, ...faces].forEach(paint);
       line.visible = !!points;
       if (points) {
         line.geometry.setFromPoints(points.map((p) => new THREE.Vector3(...p).sub(centre)));
