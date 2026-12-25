@@ -432,3 +432,71 @@ class StepHolesTests(unittest.TestCase):
             self.assertTrue(asyncio.run(step_resize_history(folder))["items"][0]["undone"])
             self.assertNotIn("error", asyncio.run(step_resize_redo(*undo)))
             self.assertEqual(source.read_bytes(), original)
+
+    def test_move_group_over_previous_positions(self):
+        from engenio.io.step_resize import move_holes
+
+        part = self.cut(self.cut(self.box, self.pin(x=6)), self.pin(x=14, radius=3))
+        part = self.cut(part, self.pin(x=10, y=22))
+        ids = [r["face_index"] for r in find_holes(part)["items"] if r["axis_start_mm"][1] < 15]
+        with tempfile.TemporaryDirectory() as folder:
+            saved, stats = move_holes(part, ids, [8, 0, 0], Path(folder) / "copy.step")
+            rows = find_holes(saved)["items"]
+            self.assertEqual(sorted((r["axis_start_mm"][:2], r["diameter_mm"]) for r in rows),
+                             [([10, 22], 4), ([14, 10], 4), ([22, 10], 6)])
+            self.assertAlmostEqual(stats["volume_change_mm3"], 0.)
+            self.assertEqual(len(stats["members"]), 2)
+
+    def test_move_single_partial_overlap_and_limits(self):
+        from engenio.io.step_resize import move_holes
+
+        part = self.cut(self.cut(self.box, self.pin()), self.pin(x=20))
+        rows = find_holes(part)["items"]
+        index = min(rows, key=lambda r: r["axis_start_mm"][0])["face_index"]
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "copy.step"
+            saved, _ = move_holes(part, [index], [-1.5, 2, 0], out)
+            self.assertEqual(sorted(r["axis_start_mm"][:2] for r in find_holes(saved)["items"]),
+                             [[8.5, 12], [20, 10]])
+            for shift in ([0, 0, 0], [1, 0, 1], [float("nan"), 0, 0], [-9, 0, 0],
+                          [7, 0, 0], [10, 0, 0], [5.75, 0, 0]):
+                with self.subTest(shift=shift), self.assertRaises(ValueError):
+                    move_holes(part, [index], shift, out)
+
+    def test_move_preview_history_and_undo(self):
+        from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+        from engenio.tools.ops_models import (step_holes, step_move_holes, step_resize_history,
+                                              step_resize_redo, step_resize_undo)
+        from engenio.tools.registry import OPS, validate_args
+
+        with tempfile.TemporaryDirectory() as folder, cache_session():
+            root = Path(folder)
+            (root / "engenio.toml").touch()
+            imported = root / "imported" / "part"
+            imported.mkdir(parents=True)
+            source = imported / "source.step"
+            writer = STEPControl_Writer()
+            writer.Transfer(self.cut(self.cut(self.box, self.pin()), self.pin(x=20)), STEPControl_AsIs)
+            writer.Write(str(source))
+            original = source.read_bytes()
+            digest = hashlib.sha256(original).hexdigest()
+            (imported / "meta.json").write_text(json.dumps(dict(digest=digest, step={"faces": 8})))
+            page = asyncio.run(step_holes(folder, "part"))
+            ids = [r["face_index"] for r in page["items"]]
+            args = validate_args(OPS["step_move_holes"], dict(
+                project=folder, model="part", revision=page["revision"], face_indices=ids,
+                dx_mm=5., dy_mm=0., dz_mm=0.))
+            args["preview_id"] = asyncio.run(step_move_holes(**args))["preview_id"]
+            for change in (dict(face_indices=ids[:1]), dict(dx_mm=4.), dict(revision="old"),
+                           dict(dx_mm=9.), dict(min_wall_mm=3.5)):
+                self.assertIn("error", asyncio.run(step_move_holes(**{**args, **change})))
+            self.assertEqual(list(imported.parent.iterdir()), [imported])
+            saved = asyncio.run(step_move_holes(**args))
+            entry, = asyncio.run(step_resize_history(folder))["items"]
+            self.assertEqual(entry["action"], "move")
+            self.assertEqual(entry["offset_mm"], [5., 0., 0.])
+            undo = (folder, saved["copy"], saved["undo_id"])
+            self.assertNotIn("error", asyncio.run(step_resize_undo(*undo)))
+            self.assertTrue(asyncio.run(step_resize_history(folder))["items"][0]["undone"])
+            self.assertNotIn("error", asyncio.run(step_resize_redo(*undo)))
+            self.assertEqual(source.read_bytes(), original)

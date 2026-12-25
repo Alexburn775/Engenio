@@ -36,7 +36,7 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
   project: string; model: string; revision: string; faceCount: number;
   selected: number[]; pick: (id: number | null, group: number[]) => void;
 }) {
-  const [edit, setEdit] = useState<{ hole: Hole; batch?: Hole[]; action: "resize" | "remove" }>();
+  const [edit, setEdit] = useState<{ hole: Hole; batch?: Hole[]; action: "resize" | "remove" | "move" }>();
   const [batch, setBatch] = useState<Hole[]>();
   function choose(rows?: Hole[]) {
     setBatch(rows);
@@ -92,6 +92,8 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
         </button>
         <button disabled={busy || batch.length < 2}
           onClick={() => setEdit({ hole: batch[0], batch, action: "resize" })}>Изменить диаметр группы</button>
+        <button disabled={busy || !batch.length}
+          onClick={() => setEdit({ hole: batch[0], batch, action: "move" })}>Переместить выбранные</button>
         <button onClick={() => choose()}>Выйти из группового выбора</button>
       </> : !!page.items.length && <button onClick={() => choose([])}>Выбрать несколько отверстий</button>}
       {!page.items.length && <span>Внутренние цилиндры не найдены.</span>}
@@ -118,6 +120,8 @@ export function StepHoles({ project, model, revision, faceCount, selected, pick 
       </div>}
       {!batch && hole?.kind === "through" && <button disabled={busy}
         onClick={() => setEdit({ hole, action: "resize" })}>Изменить диаметр</button>}
+      {!batch && hole?.kind === "through" && <button disabled={busy}
+        onClick={() => setEdit({ hole, action: "move" })}>Переместить отверстие</button>}
       {!batch && hole && <button disabled={busy}
         onClick={() => setEdit({ hole, action: "remove" })}>Убрать отверстие</button>}
       {edit && <StepResize project={project} model={model} revision={revision}
