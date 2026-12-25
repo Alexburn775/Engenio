@@ -1,4 +1,4 @@
-"""Изменение одного простого сквозного отверстия на копии тела STEP."""
+"""Создание, изменение и удаление отверстий на копии тела STEP."""
 import math
 
 import numpy as np
@@ -7,11 +7,11 @@ from engenio.io.step import _components
 from engenio.io.step_holes import find_holes
 
 
-def _through(body):
+def _holes(body):
     offset = 0
     while offset is not None:
         page = find_holes(body, offset, 100)
-        yield from (row for row in page["items"] if row["kind"] == "through")
+        yield from (row for row in page["items"] if row["kind"] in ("through", "blind"))
         offset = page["next_offset"]
 
 
@@ -24,7 +24,7 @@ def _volume(shape):
     return props.Mass()
 
 
-def _wall_distance(body, row):
+def _wall_distance(body, row, floor=None):
     """Кратчайшее расстояние от стенки отверстия до несмежных граней."""
     from OCP.BRep import BRep_Builder
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
@@ -44,6 +44,8 @@ def _wall_distance(body, row):
         if any(e.IsSame(rim) for e in _faces(f, TopAbs_EDGE, TopoDS.Edge_s) for rim in edges):
             continue
         builder.Add(others, f)
+    if floor is not None:
+        walls.append(floor)
     distances = []
     for wall in walls:
         dist = BRepExtrema_DistShapeShape(wall, others)
@@ -53,7 +55,94 @@ def _wall_distance(body, row):
     return min(distances)
 
 
-def resize_hole(body, face_index, diameter, output, min_wall_mm=0.5):
+def _planes(body):
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopoDS import TopoDS
+    from engenio.io.step_holes import _faces
+
+    for i, face in enumerate(_faces(body, TopAbs_FACE, TopoDS.Face_s)):
+        surface = BRepAdaptor_Surface(face)
+        if surface.GetType() == GeomAbs_Plane:
+            plane = surface.Plane()
+            normal = np.array(plane.Axis().Direction().Coord())
+            if (face.Orientation() == TopAbs_REVERSED) == plane.Position().Direct():
+                normal *= -1
+            yield i, face, plane, normal
+
+
+def drill_faces(body, offset, limit):
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.BRepClass import BRepClass_FaceClassifier
+    from OCP.TopAbs import TopAbs_IN
+
+    if offset < 0 or not 1 <= limit <= 100:
+        raise ValueError("Укажите offset от 0 и limit от 1 до 100.")
+    rows = []
+    for i, face, _, normal in _planes(body):
+        if i < offset:
+            continue
+        if len(rows) == limit:
+            return dict(items=rows, next_offset=i)
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        center = props.CentreOfMass()
+        rows.append(dict(face_index=i, outward=normal.tolist(), centroid_mm=center.Coord(),
+                         area_mm2=props.Mass(), centroid_inside=(
+                             BRepClass_FaceClassifier(face, center, 1e-7).State() == TopAbs_IN)))
+    return dict(items=rows, next_offset=None)
+
+
+def _entry(body, index, point, requested):
+    """Первая стенка по внутренней нормали. Не продлеваем рез через полость."""
+    from OCP.BRepClass import BRepClass_FaceClassifier
+    from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+    from OCP.TopAbs import TopAbs_IN
+    from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
+
+    if not all(math.isfinite(x) for x in (*point, requested)) or requested < 0:
+        raise ValueError("Проверьте координаты и глубину.")
+    item = next((p for p in _planes(body) if p[0] == index), None)
+    if item is None:
+        raise ValueError("Выберите плоскую грань.")
+    _, face, plane, normal = item
+    pos = np.array(point, dtype=float)
+    shift = np.dot(pos - plane.Location().Coord(), normal)
+    if abs(shift) > 1e-4:
+        raise ValueError("Центр должен лежать на выбранной плоскости.")
+    pos -= shift * normal
+    center = gp_Pnt(*pos)
+    if BRepClass_FaceClassifier(face, center, 1e-7).State() != TopAbs_IN:
+        raise ValueError("Центр должен находиться внутри выбранной грани.")
+    ray = IntCurvesFace_ShapeIntersector()
+    ray.Load(body, 1e-7)
+    ray.Perform(gp_Lin(center, gp_Dir(*(-normal))), -1e-6, 1e100)
+    if not ray.IsDone():
+        raise ValueError("Не удалось определить толщину стенки.")
+    hits = sorted(ray.WParameter(i) for i in range(1, ray.NbPnt() + 1))
+    if len(hits) < 2 or abs(hits[0]) > 1e-7 or hits[1] <= 1e-6:
+        raise ValueError("Неоднозначная граница первой стенки.")
+    if requested and requested >= hits[1] - 1e-6:
+        raise ValueError("Глубина глухого отверстия должна быть меньше толщины первой стенки.")
+    return pos.tolist(), (-normal).tolist(), requested or hits[1]
+
+
+def _cap(body, point):
+    from OCP.BRepClass import BRepClass_FaceClassifier
+    from OCP.TopAbs import TopAbs_IN
+    from OCP.gp import gp_Pnt
+
+    p = gp_Pnt(*point)
+    for i, face, plane, _ in _planes(body):
+        if plane.Distance(p) < 1e-6 and BRepClass_FaceClassifier(face, p, 1e-7).State() == TopAbs_IN:
+            return i, face
+    return None
+
+
+def resize_hole(body, face_index, diameter, output, min_wall_mm=0.5, *,
+                action="resize", point=None, depth_mm=0.0):
     """Записать STEP и проверить именно повторно прочитанное тело."""
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
     from OCP.BRepCheck import BRepCheck_Analyzer
@@ -66,15 +155,28 @@ def resize_hole(body, face_index, diameter, output, min_wall_mm=0.5):
 
     if not math.isfinite(min_wall_mm) or min_wall_mm < 0:
         raise ValueError("Минимальная стенка должна быть неотрицательной.")
-    hole = next((h for h in _through(body) if face_index in h["face_indices"]), None)
-    if hole is None:
-        raise ValueError("Выберите простое сквозное отверстие без фасок и ступеней.")
-    old = hole["diameter_mm"]
-    if not math.isfinite(diameter) or diameter <= 0 or abs(diameter - old) < 1e-6:
-        raise ValueError("Укажите другой положительный диаметр в мм.")
-    start, end = hole["axis_start_mm"], hole["axis_end_mm"]
-    axis = gp_Ax2(gp_Pnt(*start), gp_Dir(*hole["axis"]))
-    depth = hole["depth_mm"]
+    if action not in ("add", "remove", "resize"):
+        raise ValueError("Неизвестная операция.")
+    if action != "remove" and (not math.isfinite(diameter) or diameter <= 1e-6):
+        raise ValueError("Укажите положительный диаметр в мм.")
+    if action == "add":
+        start, direction, depth = _entry(body, face_index, point, depth_mm)
+        end = (np.array(start) + np.array(direction) * depth).tolist()
+        old = 0.
+        kind = "blind" if depth_mm else "through"
+    else:
+        hole = next((h for h in _holes(body) if face_index in h["face_indices"]), None)
+        if hole is None or (action == "resize" and hole["kind"] != "through"):
+            raise ValueError("Для этой операции нужно подтверждённое простое отверстие.")
+        kind = hole["kind"]
+        old = hole["diameter_mm"]
+        if action == "remove":
+            diameter = 0.
+        elif abs(diameter - old) < 1e-6:
+            raise ValueError("Укажите другой диаметр.")
+        start, end = hole["axis_start_mm"], hole["axis_end_mm"]
+        direction, depth = hole["axis"], hole["depth_mm"]
+    axis = gp_Ax2(gp_Pnt(*start), gp_Dir(*direction))
 
     def cylinder(d):
         return BRepPrimAPI_MakeCylinder(axis, d / 2, depth).Shape()
@@ -89,7 +191,9 @@ def resize_hole(body, face_index, diameter, output, min_wall_mm=0.5):
             raise ValueError("После изменения получена некорректная геометрия.")
         return shape
 
-    if diameter < old:
+    if action == "remove":
+        changed = boolean(BRepAlgoAPI_Fuse, body, cylinder(old))
+    elif diameter < old:
         sleeve = boolean(BRepAlgoAPI_Cut, cylinder(old), cylinder(diameter))
         changed = boolean(BRepAlgoAPI_Fuse, body, sleeve)
     else:
@@ -128,20 +232,33 @@ def resize_hole(body, face_index, diameter, output, min_wall_mm=0.5):
             raise ValueError("Невозможно сопоставить грани после изменения.")
         return count(unified, TopAbs_FACE)
 
+    difference = {"add": 1, "remove": -1, "resize": 0}[action] * (2 if kind == "blind" else 1)
     if (not math.isclose(actual, delta, rel_tol=1e-6, abs_tol=min(1e-7, abs(delta) * 1e-4))
-            or surface_count(body) != surface_count(saved)):
+            or surface_count(body) + difference != surface_count(saved)):
         raise ValueError("Изменение затрагивает край детали или соседние элементы.")
 
     def near(a, b):
         return np.linalg.norm(np.subtract(a, b)) <= 1e-6
 
-    for row in _through(saved):
+    info = dict(action=action, kind=kind, old_mm=old, new_mm=diameter, depth_mm=depth,
+                volume_change_mm3=actual, start_mm=start, end_mm=end)
+    if action == "remove":
+        caps = [c[0] for p in (start, end) if (c := _cap(saved, p)) is not None]
+        if len(caps) != (2 if kind == "through" else 1):
+            raise ValueError("Не удалось подтвердить восстановление поверхности.")
+        return saved, dict(info, result_face=caps[0])
+
+    for row in _holes(saved):
+        if row["kind"] != kind:
+            continue
         x, y = row["axis_start_mm"], row["axis_end_mm"]
         if (abs(row["diameter_mm"] - diameter) < 1e-6 and
                 ((near(x, start) and near(y, end)) or (near(x, end) and near(y, start)))):
-            wall = _wall_distance(saved, row)
+            cap = _cap(saved, end) if kind == "blind" else None
+            if kind == "blind" and cap is None:
+                raise ValueError("Дно отверстия не подтверждено.")
+            wall = _wall_distance(saved, row, cap[1] if cap else None)
             if wall + 1e-7 < min_wall_mm:
                 raise ValueError(f"До соседней поверхности {wall:.6g} мм, минимум {min_wall_mm:g} мм.")
-            return saved, dict(wall_mm=wall, min_wall_mm=min_wall_mm, old_mm=old, new_mm=diameter, depth_mm=depth,
-                               volume_change_mm3=actual, result_face=row["face_index"])
+            return saved, dict(info, wall_mm=wall, min_wall_mm=min_wall_mm, result_face=row["face_index"])
     raise ValueError("Не удалось подтвердить диаметр, ось и глубину после записи STEP.")

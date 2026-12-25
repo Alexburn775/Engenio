@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { StepResize } from "./StepResize";
 import { StepHoles } from "./StepHoles";
 import { useDoc } from "../store/doc";
 import { runOp } from "../transport/client";
@@ -43,6 +44,8 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
   const view = useRef<ReturnType<typeof mountStep> | null>(null);
   const [data, setData] = useState<StepData & { revision: string }>();
   const [group, setGroup] = useState<number[]>([]);
+  const [entry, setEntry] = useState<{ face: number; point: Point3 }>();
+  const [drill, setDrill] = useState(false);
   const [ids, setIds] = useState<number[]>([]);
   const [pair, setPair] = useState<Pair>();
   const [problem, setProblem] = useState("");
@@ -67,7 +70,8 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
       if (!response.ok) throw new Error("Не удалось загрузить грани STEP.");
       const geometry: StepData = await response.json();
       if (!live) return;
-      view.current = mountStep(canvas.current!, geometry, (id) => {
+      view.current = mountStep(canvas.current!, geometry, (id, point) => {
+        setEntry(geometry.faces[id].kind === "Плоскость" ? { face: id, point } : undefined);
         setPair(undefined);
         setFailure("");
         setGroup([]);
@@ -129,6 +133,12 @@ export function StepInspector({ project, model, initialPeer = "", close }: {
         {problem ? <div className="alert">{problem}</div> : !data ? "Читаю STEP…" : <>
           <span>Граней · {data.faces.length}</span>
           <p>Поверните деталь мышью. Колесо меняет масштаб. Выберите одну грань для размеров или две для расстояния.</p>
+          {!peer && revision && <p>Для нового отверстия выберите точку на плоской грани.</p>}
+          {!peer && revision && entry && ids.length === 1 && ids[0] === entry.face && <>
+            <button onClick={() => setDrill(true)}>Добавить отверстие</button>
+            {drill && <StepResize action="add" project={project} model={model} revision={revision}
+              face={entry.face} point={entry.point} diameter={0} close={() => setDrill(false)} />}
+          </>}
           {!peer && revision && <StepHoles key={revision} project={project} model={model}
             revision={revision} faceCount={data.faces.length} selected={ids}
             pick={(id, faces) => { setGroup(faces); setIds([id]); setPair(undefined); setFailure(""); }} />}
