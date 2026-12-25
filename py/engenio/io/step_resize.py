@@ -278,12 +278,11 @@ def _export(body, changed, output, delta, difference, *, abs_tol=None):
     return saved, actual
 
 
-def resize_holes(body, face_indices, diameter, output, min_wall_mm=0.5):
-    """Индексы относятся к исходному телу. После записи сверяем оси по их концам."""
-    if (not isinstance(face_indices, list) or not 2 <= len(face_indices) <= 100
+def _selection(body, face_indices, min_wall_mm, minimum, diameter=None):
+    if (not isinstance(face_indices, list) or not minimum <= len(face_indices) <= 100
             or any(type(i) is not int or i < 0 for i in face_indices)):
-        raise ValueError("Выберите от 2 до 100 сквозных отверстий.")
-    if not math.isfinite(diameter) or diameter <= 1e-6:
+        raise ValueError(f"Выберите от {minimum} до 100 сквозных отверстий.")
+    if diameter is not None and (not math.isfinite(diameter) or diameter <= 1e-6):
         raise ValueError("Укажите положительный диаметр в мм.")
     if not math.isfinite(min_wall_mm) or min_wall_mm < 0:
         raise ValueError("Минимальная стенка должна быть неотрицательной.")
@@ -297,11 +296,42 @@ def resize_holes(body, face_indices, diameter, output, min_wall_mm=0.5):
             raise ValueError(f"Грань №{i+1} не относится к простому сквозному отверстию.")
         if row["face_index"] in seen:
             raise ValueError(f"Грань №{i+1} повторяет уже выбранное отверстие.")
-        if abs(row["diameter_mm"] - diameter) < 1e-6:
+        if diameter is not None and abs(row["diameter_mm"] - diameter) < 1e-6:
             raise ValueError(f"Грань №{i+1} уже имеет заданный диаметр.")
         seen.add(row["face_index"])
         chosen[i] = row
 
+    return chosen
+
+
+def _verify_holes(saved, chosen, min_wall_mm, *, diameter=None, offset=0):
+    candidates = [r for r in _holes(saved) if r["kind"] == "through"]
+    members, faces = [], []
+    for i, row in chosen.items():
+        target = row["diameter_mm"] if diameter is None else diameter
+        ends = np.array([row["axis_start_mm"], row["axis_end_mm"]]) + offset
+        matches = []
+        for candidate in candidates:
+            if abs(candidate["diameter_mm"] - target) >= 1e-6:
+                continue
+            points = np.array([candidate["axis_start_mm"], candidate["axis_end_mm"]])
+            if any(np.linalg.norm(ends - pair, axis=1).max() <= 1e-6 for pair in (points, points[::-1])):
+                matches.append(candidate)
+        if len(matches) != 1 or matches[0]["face_index"] in faces:
+            raise ValueError(f"Грань №{i+1}. Не удалось подтвердить диаметр, ось и глубину.")
+        match = matches[0]
+        wall = _wall_distance(saved, match)
+        if wall + 1e-7 < min_wall_mm:
+            raise ValueError(f"Грань №{i+1}. До соседней поверхности {wall:.6g} мм, минимум {min_wall_mm:g} мм.")
+        faces.extend(match["face_indices"])
+        members.append(dict(face_index=i, old_mm=row["diameter_mm"], depth_mm=row["depth_mm"],
+                            result_face=match["face_index"], wall_mm=wall))
+    return members, faces
+
+
+def resize_holes(body, face_indices, diameter, output, min_wall_mm=0.5):
+    """Индексы относятся к исходному телу. После записи сверяем оси по их концам."""
+    chosen = _selection(body, face_indices, min_wall_mm, 2, diameter)
     # Сначала сузить большие отверстия, чтобы освободить материал для расширения соседних.
     changed = body
     deltas = []
@@ -319,25 +349,48 @@ def resize_holes(body, face_indices, diameter, output, min_wall_mm=0.5):
         deltas.append(delta)
 
     saved, actual = _export(body, changed, output, math.fsum(deltas), 0, abs_tol=1e-7)
-    candidates = [r for r in _holes(saved) if r["kind"] == "through"
-                  and abs(r["diameter_mm"] - diameter) < 1e-6]
-    members, faces = [], []
-    for i, row in chosen.items():
-        ends = np.array([row["axis_start_mm"], row["axis_end_mm"]])
-        matches = []
-        for candidate in candidates:
-            points = np.array([candidate["axis_start_mm"], candidate["axis_end_mm"]])
-            if any(np.linalg.norm(ends - pair, axis=1).max() <= 1e-6 for pair in (points, points[::-1])):
-                matches.append(candidate)
-        if len(matches) != 1 or matches[0]["face_index"] in faces:
-            raise ValueError(f"Грань №{i+1}. Не удалось подтвердить диаметр, ось и глубину.")
-        match = matches[0]
-        wall = _wall_distance(saved, match)
-        if wall + 1e-7 < min_wall_mm:
-            raise ValueError(f"Грань №{i+1}. До соседней поверхности {wall:.6g} мм, минимум {min_wall_mm:g} мм.")
-        faces.extend(match["face_indices"])
-        members.append(dict(face_index=i, old_mm=row["diameter_mm"], depth_mm=row["depth_mm"],
-                            result_face=match["face_index"], wall_mm=wall))
+    members, faces = _verify_holes(saved, chosen, min_wall_mm, diameter=diameter)
     return saved, dict(action="batch", kind="through", count=len(members), members=members,
                        new_mm=diameter, result_faces=faces, min_wall_mm=min_wall_mm,
+                       wall_mm=min(m["wall_mm"] for m in members), volume_change_mm3=actual)
+
+
+def move_holes(body, face_indices, offset, output, min_wall_mm=0.5):
+    """Перенести сквозные отверстия на один вектор в координатах STEP."""
+    shift = np.asarray(offset, dtype=float)
+    if shift.shape != (3,) or not np.isfinite(shift).all() or math.hypot(*shift) <= 1e-6:
+        raise ValueError("Укажите ненулевое конечное смещение по X, Y, Z.")
+    chosen = _selection(body, face_indices, min_wall_mm, 1)
+    for i, row in chosen.items():
+        if abs(np.dot(shift, row["axis"])) > 1e-7:
+            raise ValueError(f"Грань №{i+1}. Смещение должно быть перпендикулярно оси отверстия.")
+
+    # Новая позиция может перекрывать прежнюю позицию любого участника группы.
+    # До сверления восстанавливаем материал во всех исходных отверстиях.
+    changed = body
+    for filling in (True, False):
+        for i, row in chosen.items():
+            start = row["axis_start_mm"]
+            diameter, depth = row["diameter_mm"], row["depth_mm"]
+            expected = math.pi * diameter ** 2 * depth / 4
+            if not filling:
+                start = (np.array(start) + shift).tolist()
+                end = (np.array(row["axis_end_mm"]) + shift).tolist()
+                if _cap(changed, start) is None or _cap(changed, end) is None:
+                    raise ValueError(f"Грань №{i+1}. В новой позиции не подтверждены обе поверхности.")
+                expected = -expected
+            try:
+                result = _change(changed, start, row["axis"], depth,
+                                 diameter if filling else 0., 0. if filling else diameter)
+                if not math.isclose(_volume(result) - _volume(changed), expected,
+                                    rel_tol=1e-6, abs_tol=min(1e-7, abs(expected) * 1e-4)):
+                    raise ValueError("Перемещение затрагивает край или соседние элементы.")
+            except ValueError as exc:
+                raise ValueError(f"Грань №{i+1}. {exc}") from exc
+            changed = result
+
+    saved, actual = _export(body, changed, output, 0., 0, abs_tol=1e-7)
+    members, faces = _verify_holes(saved, chosen, min_wall_mm, offset=shift)
+    return saved, dict(action="move", kind="through", count=len(members), members=members,
+                       offset_mm=shift.tolist(), result_faces=faces, min_wall_mm=min_wall_mm,
                        wall_mm=min(m["wall_mm"] for m in members), volume_change_mm3=actual)

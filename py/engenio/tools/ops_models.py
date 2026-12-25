@@ -904,6 +904,27 @@ async def step_resize_holes(
     return _edit_hole(project, model, revision, face_indices, diameter_mm, preview_id, min_wall_mm, "batch")
 
 
+@op("step_move_holes", cli_name="step-move-holes", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Переместить сквозные отверстия",
+    summary="Общее смещение XYZ в системе STEP поперёк оси каждого отверстия. Сначала получите предпросмотр без preview_id. Только после подтверждения "
+            "пользователя повторите с полученным preview_id для сохранения отдельной "
+            "STEP-копии выбранного тела. Исходная модель и сборка сохраняются.")
+async def step_move_holes(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_holes для отдельного тела")],
+    face_indices: Annotated[list[int], Arg(help="по одному face_index из step_holes для 1–100 сквозных отверстий")],
+    dx_mm: Annotated[float, Arg(help="смещение по X, мм")],
+    dy_mm: Annotated[float, Arg(help="смещение по Y, мм")],
+    dz_mm: Annotated[float, Arg(help="смещение по Z, мм")],
+    preview_id: Annotated[str, Arg(help="для сохранения после подтверждения")] = "",
+    min_wall_mm: Annotated[float, Arg(help="минимум до несмежных поверхностей, мм")] = 0.5,
+) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_indices, 0., preview_id, min_wall_mm,
+                      "move", point=[float(dx_mm), float(dy_mm), float(dz_mm)])
+
+
 @op("step_drill_faces", cli_name="step-drill-faces", group="чужие модели",
     isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Плоские грани STEP",
@@ -975,7 +996,7 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
 
     from engenio.build.cache import BuildCache
     from engenio.io.step import inspect_body
-    from engenio.io.step_resize import resize_hole, resize_holes
+    from engenio.io.step_resize import move_holes, resize_hole, resize_holes
     from engenio.io.step_review import review_bodies
 
     def run():
@@ -988,7 +1009,9 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
         with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as temp:
             output = Path(temp.name)
         try:
-            if action == "batch":
+            if action == "move":
+                body, stats = move_holes(bodies[index], face_index, point, output, min_wall_mm)
+            elif action == "batch":
                 body, stats = resize_holes(bodies[index], face_index, float(diameter_mm), output, min_wall_mm)
             else:
                 body, stats = resize_hole(bodies[index], face_index, float(diameter_mm), output, min_wall_mm,
@@ -999,7 +1022,10 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
             if not preview_id:
                 with BuildCache(root / ".engenio" / "cache") as cache:
                     blob = cache.put_blob(data, "json", kind="step-inspect")
-                if action == "batch":
+                if action == "move":
+                    label = (f"Отверстий — {stats['count']}. Смещение XYZ {point} мм. "
+                             f"Минимальная стенка {stats['wall_mm']:g} мм.")
+                elif action == "batch":
                     label = f"Отверстий — {stats['count']}, новый Ø{diameter_mm:g} мм. Минимальная стенка {stats['wall_mm']:g} мм."
                 else:
                     label = {"add": f"Новое отверстие Ø{diameter_mm:g} мм",
@@ -1014,7 +1040,7 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
             if (base / name).exists() or (base / name).is_symlink():
                 raise ValueError("Имя копии занято.")
             meta = dict(source=name + ".step", digest=hashlib.sha256(output.read_bytes()).hexdigest(),
-                        step_resize=dict(original=model, revision=revision, face_index=face_index[0] if action == "batch" else face_index, **stats))
+                        step_resize=dict(original=model, revision=revision, face_index=face_index[0] if action in ("batch", "move") else face_index, **stats))
             stored = _store_model(root, name, source=output, mesh=None, meta_extra=meta,
                                   repair_level="none")
             return dict(stats, copy=name, undo_id=_copy_stamp(stored["folder"]),
@@ -1068,6 +1094,9 @@ def _resize_record(folder, model):
     edit = meta["step_resize"]
     if meta["name"] != model:
         raise ValueError("Имя копии изменилось.")
+    if edit.get("action") == "move":
+        return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+                    action="move", members=edit["members"], offset_mm=edit["offset_mm"])
     if edit.get("action") == "batch":
         return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
                     action="batch", members=edit["members"], new_mm=edit["new_mm"])

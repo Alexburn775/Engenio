@@ -26,14 +26,15 @@ async function operation<T>(name: string, args: Record<string, unknown>) {
 
 export function StepResize({ project, model, revision, face, diameter, batch, point, action = "resize", close }: {
   batch?: { face_index: number; diameter_mm: number }[];
-  point?: number[]; action?: "add" | "resize" | "remove";
+  point?: number[]; action?: "add" | "resize" | "remove" | "move";
   project: string; model: string; revision: string; face: number; diameter: number; close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const adding = action === "add", removing = action === "remove";
-  const title = batch ? "Изменить диаметр группы" : adding ? "Добавить отверстие" : removing ? "Убрать отверстие" : "Изменить диаметр";
-  const [coords, setCoords] = useState(() => (point ?? []).map(n => String(Number(n.toFixed(7)))));
+  const moving = action === "move";
+  const title = moving ? "Переместить отверстия" : batch ? "Изменить диаметр группы" : adding ? "Добавить отверстие" : removing ? "Убрать отверстие" : "Изменить диаметр";
+  const [coords, setCoords] = useState(() => (moving ? [0, 0, 0] : point ?? []).map(n => String(Number(n.toFixed(7)))));
   const [blind, setBlind] = useState(false);
   const [depth, setDepth] = useState("");
   const [input, setInput] = useState("");
@@ -50,7 +51,7 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
     /^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:e[+-]?\d+)?$/i.test(s.trim()) && Number.isFinite(parse(s)));
   const validDepth = !blind || (/^\d+(?:[.,]\d+)?$/.test(depth.trim()) &&
     Number.isFinite(parse(depth)) && parse(depth) > 0);
-  const valid = removing || /^\d+(?:[.,]\d+)?$/.test(input.trim()) && Number.isFinite(target)
+  const valid = moving ? validCenter && Math.hypot(...coords.map(parse)) > 1e-6 : removing || /^\d+(?:[.,]\d+)?$/.test(input.trim()) && Number.isFinite(target)
     && target > 0 && (batch ? batch.every(h => Math.abs(target - h.diameter_mm) >= 1e-6)
       : Math.abs(target - diameter) >= 1e-6);
 
@@ -76,11 +77,12 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
     setBusy(true);
     setError("");
     try {
-      const name = batch ? "step_resize_holes" : "step_" + action + "_hole";
+      const name = moving ? "step_move_holes" : batch ? "step_resize_holes" : "step_" + action + "_hole";
       const [x_mm, y_mm, z_mm] = coords.map(parse);
       const args = { project, model, revision,
-        ...(batch ? { face_indices: batch.map(h => h.face_index) } : { face_index: face }),
-        ...(!removing ? { diameter_mm: target, min_wall_mm } : {}),
+        ...(batch || moving ? { face_indices: batch?.map(h => h.face_index) ?? [face] } : { face_index: face }),
+        ...(moving ? { dx_mm: x_mm, dy_mm: y_mm, dz_mm: z_mm, min_wall_mm }
+          : !removing ? { diameter_mm: target, min_wall_mm } : {}),
         ...(adding ? { x_mm, y_mm, z_mm, depth_mm: blind ? parse(depth) : 0 } : {}) };
       if (saved) {
         await operation("step_resize_undo", { project, model: saved.copy, undo_id: saved.undo_id });
@@ -117,12 +119,13 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
     <div className="cad-work">
       {preview ? <canvas ref={canvas} aria-label="Предпросмотр изменённой детали" /> :
         <div style={{ display: "grid", placeItems: "center", padding: 20 }}>
-          {busy ? "Проверяю геометрию…" : removing ? "Откройте предпросмотр заполненной детали" : "Задайте диаметр для предпросмотра"}
+          {busy ? "Проверяю геометрию…" : moving ? "Задайте смещение для предпросмотра" : removing ? "Откройте предпросмотр заполненной детали" : "Задайте диаметр для предпросмотра"}
         </div>}
       <aside aria-live="polite">
         <strong>{title}</strong>
-        {adding && <>
-          <p>Центр на выбранной грани в координатах STEP, мм</p>
+        {(moving || adding) && <>
+          <p>{moving ? "Смещение по осям STEP, мм. Вектор должен быть перпендикулярен оси каждого отверстия."
+            : "Центр на выбранной грани в координатах STEP, мм"}</p>
           {coords.map((value, i) => <label key={i}>{"XYZ"[i]}
             <input className="field" style={{ width: "100%" }} inputMode="text" value={value}
               disabled={busy || !!saved} onChange={(e) => {
@@ -130,6 +133,9 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
                 setPreview(undefined); setError("");
               }} />
           </label>)}
+          {moving && !valid && <span>Введите ненулевое смещение.</span>}
+        </>}
+        {adding && <>
           <label>Тип отверстия
             <select className="field" style={{ width: "100%" }} value={blind ? "blind" : "through"}
               disabled={busy || !!saved} onChange={(e) => {
@@ -159,7 +165,7 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
         </details>}
         {!batch && !adding &&
         <span>Исходный Ø {diameter.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</span>}
-        {!removing && <>
+        {!removing && !moving && <>
         <label>Новый диаметр, мм
           <input className="field" style={{ width: "100%" }} inputMode="decimal" value={input}
             disabled={busy || !!saved} onChange={(e) => {
@@ -167,6 +173,8 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
             }} />
         </label>
         {input && !valid && <span>Введите другой положительный диаметр.</span>}
+        </>}
+        {!removing && <>
         <label>Минимальная стенка, мм
           <input className="field" style={{ width: "100%" }} inputMode="decimal" value={minimum}
             disabled={busy || !!saved} aria-invalid={!wallValid} onChange={(e) => {
@@ -177,7 +185,7 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
         <p>Проверяется расстояние до несмежных поверхностей. Подберите порог под технологию изготовления.</p>
         </>}
         {preview && <section className="cad-result">
-          {removing ? <b>Отверстие заполнено</b> : <b>Ø {preview.new_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</b>}
+          {moving ? <b>Смещение XYZ ({coords.join(" / ")}) мм</b> : removing ? <b>Отверстие заполнено</b> : <b>Ø {preview.new_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</b>}
           {preview.depth_mm != null && <span>Глубина {preview.depth_mm.toLocaleString("ru-RU")} мм</span>}
           {preview.wall_mm != null && <span>До ближайшей несмежной грани {preview.wall_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 6 })} мм</span>}
           Изменение объёма {preview.volume_change_mm3.toLocaleString("ru-RU")} мм³
