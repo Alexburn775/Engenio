@@ -30,13 +30,13 @@ function FaceCard({ face, id, label }: { face: Surface; id: number; label?: stri
   </section>;
 }
 
-export function StepInspector({ project, model, close }: {
-  project: string; model: string; close: () => void;
+export function StepInspector({ project, model, initialPeer = "", close }: {
+  project: string; model: string; initialPeer?: string; close: () => void;
 }) {
   const models = useDoc((s) => s.models);
   const assembly = models.find((m) => m.name === model)?.assembly_id;
   const peers = assembly ? models.filter((m) => m.assembly_id === assembly && m.name !== model) : [];
-  const [peer, choose] = useState("");
+  const [peer, choose] = useState(initialPeer);
   const dialog = useRef<HTMLDialogElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const view = useRef<ReturnType<typeof mountStep> | null>(null);
