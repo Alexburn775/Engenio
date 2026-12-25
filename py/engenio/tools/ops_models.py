@@ -843,3 +843,106 @@ async def step_inspect(
         return {"revision": version, "url": f"/obj/{blob}.json"}
 
     return _guard(run)
+
+
+def _copy_stamp(folder):
+    import hashlib
+
+    names = {"source.step", "meta.json", "result.stl"}
+    if {p.name for p in folder.iterdir()} != names:
+        raise ValueError("Состав копии изменился.")
+    stamp = hashlib.sha256()
+    for name in sorted(names):
+        path = folder / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Файлы копии изменились.")
+        stamp.update(hashlib.sha256(path.read_bytes()).digest())
+    return stamp.hexdigest()
+
+
+@op("step_resize_hole", cli_name="step-resize-hole", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Изменить диаметр сквозного отверстия",
+    summary="Сначала получите предпросмотр без preview_id. Только после подтверждения "
+            "пользователя повторите с полученным preview_id для сохранения отдельной "
+            "STEP-копии выбранного тела. Исходная модель и сборка сохраняются.")
+async def step_resize_hole(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_holes для отдельного тела")],
+    face_index: Annotated[int, Arg(help="индекс сквозного отверстия из step_holes с нуля")],
+    diameter_mm: Annotated[float, Arg(help="новый диаметр, мм")],
+    preview_id: Annotated[str, Arg(help="для сохранения после подтверждения")] = "",
+) -> dict[str, Any]:
+    import hashlib
+    import json
+    import tempfile
+    from uuid import uuid4
+
+    from engenio.build.cache import BuildCache
+    from engenio.io.step import inspect_body
+    from engenio.io.step_resize import resize_hole
+    from engenio.io.step_review import review_bodies
+
+    def run():
+        root, base, _, source, digest, index = _step_source(project, model)
+        if revision != f"{digest}:{index}" or base.is_symlink():
+            raise ValueError("Источник изменился. Повторите анализ.")
+        bodies = review_bodies(source, digest)
+        if type(index) is not int or not 0 <= index < len(bodies):
+            raise ValueError("Компонент не найден.")
+        with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as temp:
+            output = Path(temp.name)
+        try:
+            body, stats = resize_hole(bodies[index], face_index, float(diameter_mm), output)
+            data = json.dumps(inspect_body(body), allow_nan=False, separators=(",", ":")).encode()
+            params = [model, revision, face_index, float(diameter_mm)]
+            token = hashlib.sha256(json.dumps(params).encode() + data).hexdigest()
+            if not preview_id:
+                with BuildCache(root / ".engenio" / "cache") as cache:
+                    blob = cache.put_blob(data, "json", kind="step-inspect")
+                return dict(stats, preview_id=token, url=f"/obj/{blob}.json",
+                            report=f"Предпросмотр Ø{stats['old_mm']:g} → Ø{diameter_mm:g} мм. "
+                                   "Для сохранения копии требуется подтверждение.")
+            if token != preview_id:
+                raise ValueError("Предпросмотр не совпадает. Повторите проверку.")
+            name = model[:44] + "_edit_" + uuid4().hex[:12]
+            if (base / name).exists() or (base / name).is_symlink():
+                raise ValueError("Имя копии занято.")
+            meta = dict(source=name + ".step", digest=hashlib.sha256(output.read_bytes()).hexdigest(),
+                        step_resize=dict(original=model, revision=revision, face_index=face_index, **stats))
+            stored = _store_model(root, name, source=output, mesh=None, meta_extra=meta,
+                                  repair_level="none")
+            return dict(stats, copy=name, undo_id=_copy_stamp(stored["folder"]),
+                        path=f"imported/{name}/source.step", report=f"Сохранена STEP-копия {name}.")
+
+        finally:
+            output.unlink(missing_ok=True)
+
+    return _guard(run)
+
+
+@op("step_resize_undo", cli_name="step-resize-undo", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Отменить сохранение STEP-копии",
+    summary="Убрать неизменённую копию из списка моделей и сохранить её в скрытом каталоге проекта.")
+async def step_resize_undo(
+    project: Project,
+    model: Annotated[str, Arg(help="имя копии из поля copy")],
+    undo_id: Annotated[str, Arg(help="undo_id операции сохранения")],
+) -> dict[str, Any]:
+    from uuid import uuid4
+    from engenio.build.imported import used_by
+
+    def run():
+        root, base, meta, _, _, _ = _step_source(project, model)
+        folder = base / model
+        if (base.is_symlink() or folder.is_symlink() or not meta.get("step_resize")
+                or not re.fullmatch(r".+_edit_[0-9a-f]{12}", model)
+                or _copy_stamp(folder) != undo_id or used_by(root, model)):
+            raise ValueError("Копия изменена или используется в проекте. Отмена невозможна.")
+        target = base / (".undo-" + uuid4().hex)
+        folder.rename(target)
+        return dict(path=str(target.relative_to(root)), report="Копия убрана из списка моделей.")
+
+    return _guard(run)
