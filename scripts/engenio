@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Engenio из dmenu, меню и терминала. Ставится ссылкой: `make install`
+# (~/.local/bin/engenio → этот файл).
+#
+#   engenio                открыть окно с пустым проектом «Без названия»
+#   engenio <каталог>      открыть окно с этим проектом
+#   engenio <файл.engenio>   распаковать архив рядом с ним и открыть окно
+#   engenio check <проект> и любая другая команда — обычный CLI
+#
+# Окно отрывается от терминала: из dmenu терминала нет вовсе, а из консоли
+# незачем держать её занятой. Вывод окна — в журнал, путь к нему печатается.
+# Ошибку, которую из dmenu не увидеть, показывает уведомление.
+set -euo pipefail
+
+self=$(readlink -f "${BASH_SOURCE[0]}")
+root=$(cd "$(dirname "$self")/.." && pwd)
+python="$root/.venv/bin/python"
+electron="$root/node_modules/electron/dist/electron"
+main="$root/apps/shell/dist/main/main.js"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/engenio"
+
+fail() {
+  echo "engenio: $1" >&2
+  if [[ ! -t 2 ]] && command -v notify-send >/dev/null; then
+    notify-send -u critical "Engenio не запустился" "$1" || true
+  fi
+  exit 1
+}
+
+# Архив проекта — окно: распакует его оболочка той же операцией `unpack`.
+archive=""
+if [[ $# -gt 0 && -f "$1" && "${1,,}" == *.engenio ]]; then
+  archive=$(readlink -f "$1")
+fi
+
+# Первый аргумент — не каталог и не архив: это команда CLI (check, init, --help…).
+if [[ $# -gt 0 && -z "$archive" && ! -d "$1" ]]; then
+  [[ -x "$python" ]] || fail "нет окружения Python: $python"
+  exec "$python" -m engenio.cli "$@"
+fi
+
+project=()
+if [[ -n "$archive" ]]; then
+  project=("$archive")
+elif [[ $# -gt 0 ]]; then
+  dir=$(readlink -f "$1")
+  [[ -f "$dir/engenio.toml" ]] || fail "$dir — не проект Engenio: нет engenio.toml. Новый проект: engenio init $dir"
+  project=("$dir")
+fi
+
+[[ -x "$electron" ]] || fail "нет Electron: запустите scripts/bootstrap.sh в $root"
+[[ -f "$main" ]] || fail "окно не собрано: npm run build в $root"
+
+mkdir -p "$state"
+log="$state/window.log"
+# Журнал не растёт без конца: больше LOG_MAX — уезжает в window.1.log (тот —
+# в window.2.log) при запуске. Журнал упавшего запуска так переживает и
+# следующий запуск, и ещё один (идея из cadcraft). Окно, уже работающее,
+# пишет в переименованный файл — его вывод не теряется.
+LOG_MAX=$((4 * 1024 * 1024))
+if [[ -f "$log" ]] && (( $(stat -c %s "$log") > LOG_MAX )); then
+  [[ -f "$state/window.1.log" ]] && mv -f "$state/window.1.log" "$state/window.2.log"
+  mv -f "$log" "$state/window.1.log"
+fi
+{ echo; echo "=== $(date '+%F %T') engenio ${project[*]:-}"; } >>"$log"
+cd "$root"
+setsid -f "$electron" "$main" "${project[@]}" >>"$log" 2>&1 </dev/null
+if [[ -t 1 ]]; then
+  echo "Engenio открывается${project:+: ${project[0]}}. Журнал окна: $log"
+fi

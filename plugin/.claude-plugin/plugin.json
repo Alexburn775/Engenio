@@ -1,0 +1,6 @@
+{
+  "name": "engenio",
+  "version": "0.1.2",
+  "description": "Инженерные инструменты Engenio для Claude Code: моделирование, анализ, проверка и подготовка изделий к производству через MCP.",
+  "author": { "name": "Alexburn775", "url": "https://github.com/Alexburn775" }
+}

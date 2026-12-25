@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Проверить запуск Codex и обратиться к настоящему MCP Engenio."""
+
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+args = sys.argv[1:]
+probe = args[-2:] == ["app-server", "--stdio"]
+if probe:
+    args = args[:-2]
+assert args[::2] == ["-c"] * len(args[1::2])
+config = tomllib.loads("\n".join(args[1::2]))
+source = "/<session-flags>/config.toml"
+entries = []
+for event in ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse"):
+    handler = config["hooks"][event][0]["hooks"][0]
+    entries.append({
+        "eventName": event[0].lower() + event[1:], "command": handler["command"],
+        "key": f"{source}:{event.lower()}:0:0", "source": "sessionFlags", "sourcePath": source,
+        "enabled": True, "currentHash": "sha256:" + hashlib.sha256(handler["command"].encode()).hexdigest(),
+    })
+if probe:
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message["method"] == "initialize":
+            print(json.dumps({"id": message["id"], "result": {}}), flush=True)
+        if message["method"] == "hooks/list":
+            print(json.dumps({"id": message["id"], "result": {"data": [{"hooks": entries}]}}), flush=True)
+    sys.exit(0)
+
+assert config["hooks"]["state"] == {
+    item["key"]: {"trusted_hash": item["currentHash"]} for item in entries
+}
+startup = subprocess.run(
+    shlex.split(entries[0]["command"]),
+    input=json.dumps({"cwd": os.getcwd(), "source": "startup"}),
+    capture_output=True, text=True, check=True, timeout=10,
+)
+context = json.loads(startup.stdout)["hookSpecificOutput"]["additionalContext"]
+assert "Правила, за нарушение которых платят печатью" in context
+assert "Сводка проекта Engenio" in context and "Аудит Engenio" in context
+config = config["mcp_servers"]["engenio_window"]
+assert "ENGENIO_HANDSHAKE" not in os.environ
+assert os.environ["HTTPS_PROXY"] == "http://127.0.0.1:1"
+assert "127.0.0.1" in os.environ["NO_PROXY"].split(",")
+handshake = Path(config["env"]["ENGENIO_HANDSHAKE"])
+assert Path(json.loads(handshake.read_text())["project"]) == Path.cwd()
+
+with subprocess.Popen(
+    [config["command"], *config["args"]],
+    env={**os.environ, **config["env"]},
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+) as mcp:
+    request_id = 0
+
+    def rpc(method, params, *, notify=False):
+        global request_id
+        request_id += 1
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notify:
+            message["id"] = request_id
+        mcp.stdin.write(json.dumps(message) + "\n")
+        mcp.stdin.flush()
+        if not notify:
+            for line in mcp.stdout:
+                reply = json.loads(line)
+                if reply.get("id") == request_id:
+                    assert "error" not in reply, reply
+                    return reply["result"]
+            raise RuntimeError(f"MCP завершился до ответа на {method}")
+
+    def call(name, **arguments):
+        result = rpc("tools/call", {"name": name, "arguments": arguments})
+        assert not result.get("isError"), result
+        return json.loads(result["content"][0]["text"])
+
+    rpc("initialize", {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "engenio-ui-test", "version": "1"},
+    })
+    rpc("notifications/initialized", {}, notify=True)
+    assert "window" in call("window_state")
+    assert "крышка" in call("project_info")["parts"]
+    print("CODEX_MCP_OK", flush=True)
+
+    for line in sys.stdin:
+        if line.strip() == "show":
+            shown = call("window_show", parts=["крышка"], isolate=True, note="Показано через MCP Codex")
+            assert shown.get("shown", {}).get("parts") == ["крышка"], shown
+        print(f"эхо: {line.strip()}", flush=True)
+    mcp.stdin.close()
