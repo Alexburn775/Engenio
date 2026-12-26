@@ -8,15 +8,18 @@
  * «намерено» отличается от «предположено», а предположенное, которое блокирует
  * печать, видно сразу и без поиска.
  *
- * ПРАВКА идёт той же операцией `param_set`, что и у агента: файл параметров
+ * Обычная правка идёт через `param_set`. Для edit_range окно сначала показывает
+ * сборку и через `param_apply` вызывает тот же механизм записи. Файл параметров
  * меняется по месту, с комментариями, а правила реестра действуют и тут —
  * производный не правится, угаданный держится своего диапазона, замер приходит
  * с источником. Окно ничего не проверяет само: что можно, решает сервер, а
  * окно показывает его ответ.
  */
-import { Pencil, TriangleAlert } from "lucide-react";
+import { Pencil, SlidersHorizontal, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 
+import { parseNumber } from "./dimension";
+import { DimensionEditor } from "./DimensionEditor";
 import type { Param } from "../store/doc";
 import { useDoc } from "../store/doc";
 import { amount, unit } from "../units";
@@ -36,14 +39,6 @@ const TONE: Record<Param["provenance"], string> = {
   standard: "info",
   chosen: "accent",
 };
-
-/** Число из поля ввода: запятая как десятичный разделитель — тоже число. */
-function parseNumber(text: string): number | null {
-  const cleaned = text.trim().replace(",", ".");
-  if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(cleaned)) return null;
-  const value = Number(cleaned);
-  return Number.isFinite(value) ? value : null;
-}
 
 function Editor({ name, param, onDone }: { name: string; param: Param; onDone: () => void }) {
   const saving = useDoc((s) => s.savingParam === name);
@@ -125,6 +120,8 @@ function Editor({ name, param, onDone }: { name: string; param: Param; onDone: (
 
 export function Params() {
   const params = useDoc((s) => s.params);
+  const project = useDoc((s) => s.project);
+  const [dimension, setDimension] = useState<{ name: string; param: Param; revision: string }>();
   const checks = useDoc((s) => s.checks);
   const problem = useDoc((s) => s.problems.params);
   const [onlyUnknown, setOnlyUnknown] = useState(false);
@@ -154,6 +151,8 @@ export function Params() {
   return (
     <>
       {problem && <div className="alert">{problem}</div>}
+      {dimension && <DimensionEditor {...dimension} project={project}
+        close={() => setDimension(undefined)} />}
 
       {!params.summary.print_ready && (
         <div className="verdict warn">
@@ -200,22 +199,32 @@ export function Params() {
                 {editable && editing !== name && (
                   <button
                     className="param-change"
-                    title="изменить значение или записать замер"
+                    title={p.edit_range ? "изменить размер с предпросмотром" : "изменить значение или записать замер"}
                     aria-label={`изменить ${name}`}
-                    onClick={() => setEditing(name)}
+                    onClick={() => {
+                      if (p.edit_range && params.edit_revision) {
+                        setEditing(null);
+                        setDimension({ name, param: p, revision: params.edit_revision });
+                      } else setEditing(name);
+                    }}
                   >
-                    <Pencil size={13} />
+                    {p.edit_range ? <SlidersHorizontal size={15} /> : <Pencil size={13} />}
                   </button>
                 )}
               </span>
             </div>
-            {(p.blocking || p.range || p.tolerance !== undefined || uses > 0 || unread) && (
+            {(p.blocking || p.edit_range || p.range || p.tolerance !== undefined || uses > 0 || unread) && (
               <div className="sub">
                 {[
                   p.blocking && <span key="b" className="warn">блокирует печать</span>,
                   unread && (
                     <span key="n" className="warn" title="его не читает ни одна деталь и ни одна проверка: правка ничего не изменит">
                       никто не читает
+                    </span>
+                  ),
+                  p.edit_range && (
+                    <span key="edit" className="accent">
+                      размер {amount(p.edit_range[0])}…{amount(p.edit_range[1], p.unit)}
                     </span>
                   ),
                   p.range && (

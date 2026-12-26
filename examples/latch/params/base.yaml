@@ -1,4 +1,4 @@
-CASE_W:  {value: 60.0, unit: mm, provenance: chosen, reason: "ширина под плату"}
+CASE_W:  {value: 60.0, unit: mm, provenance: chosen, edit_range: [45, 90], reason: "ширина под плату"}
 CASE_D:  {value: 40.0, unit: mm, provenance: chosen, reason: "глубина под плату"}
 CASE_H:  {value: 20.0, unit: mm, provenance: chosen, reason: "высота корпуса"}
 

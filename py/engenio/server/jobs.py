@@ -41,7 +41,7 @@ EMIT_POLL_S = 0.2
 SERVICE_OPS = frozenset({
     "window_report", "window_state", "section", "section_scene", "measure_probe",
     "project_info",
-    "params_list", "imported_list", "imported_views", "snapshot_list", "sim_list",
+    "params_list", "param_preview", "imported_list", "imported_views", "snapshot_list", "sim_list",
     "cache_stats", "fonts_list", "check_list", "trash_list"})
 
 

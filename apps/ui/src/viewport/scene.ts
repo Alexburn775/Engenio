@@ -557,6 +557,7 @@ export class Viewport {
       return true;
     });
     await Promise.all(jobs.map((p) => this.load(p)));
+    if (this.disposed) return;
 
     // Первая геометрия — единственный момент, когда камеру двигают без
     // просьбы: до неё вписывать было не во что, а после человек уже сам
@@ -574,6 +575,12 @@ export class Viewport {
     }
     this.select(this.selectedName);                // рамка — по новому объекту
     this.invalidate();
+  }
+
+  /** В том числе ловит отказ загрузки GLB, когда в кадре осталась старая деталь. */
+  matches(wanted: PartGeometry[]): boolean {
+    return !this.disposed && this.parts.size === wanted.length &&
+      wanted.every(p => this.parts.get(p.name)?.digest === p.digest);
   }
 
   private load(part: PartGeometry): Promise<void> {
