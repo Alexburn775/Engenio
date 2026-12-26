@@ -26,8 +26,12 @@ def build_variant(body, params, output):
         saved, stats = resize_hole(body, face, diameter, output, wall,
                                    action=action, point=point, depth_mm=depth)
     data = json.dumps(inspect_body(saved), allow_nan=False, separators=(",", ":")).encode()
-    token = hashlib.sha256(json.dumps(params).encode() + data).hexdigest()
+    token = _fingerprint(params, data)
     return saved, stats, data, token
+
+
+def _fingerprint(params, data):
+    return hashlib.sha256(json.dumps(params).encode() + data).hexdigest()
 
 
 def _identity(root, assembly, names):
@@ -164,7 +168,8 @@ def _compare(bodies, index, changed, names, target, params, stats, minimum, maxi
                 scope="step_source_positions", complete=not counts["error"],
                 before_axis_offset_mm=before_axis, axis_offset_mm=after_axis,
                 min_clearance_mm=minimum, max_axis_offset_mm=maximum, boundary_band_mm=eps,
-                assessment=assessment, saved=False, can_confirm=False), rows
+                assessment=assessment, saved=False,
+                can_confirm=assessment in ("within_limits", "boundary", "review")), rows
 
 
 def compare_page(cache, root, assembly, names, source, digest, index, model, peer,
@@ -183,7 +188,7 @@ def compare_page(cache, root, assembly, names, source, digest, index, model, pee
         raise ValueError("Другая версия или экземпляр детали. Повторите предпросмотр.")
     key = [candidate_id, peer, minimum, maximum]
     if comparison_id:
-        result = _cached(cache, comparison_id, "comparison-1", key)
+        result = _cached(cache, comparison_id, "comparison-2", key)
     else:
         bodies = review_bodies(source, digest)
         if set(names) != set(range(len(bodies))):
@@ -200,9 +205,13 @@ def compare_page(cache, root, assembly, names, source, digest, index, model, pee
         summary, rows = _compare(bodies, index, changed, names, target, params, stats, minimum, maximum)
         summary.update(revision=params[2], candidate_id=candidate_id, assembly_id=assembly)
         chunks = [_put(cache, rows[i:i+100]) for i in range(0, len(rows), 100)]
-        result = dict(schema="comparison-1", identity=key, created=time.time(), summary=summary, chunks=chunks)
+        result = dict(schema="comparison-2", identity=key, created=time.time(), summary=summary, chunks=chunks)
         comparison_id = _put(cache, result)
 
+    return _page(cache, result, comparison_id, offset, limit)
+
+
+def _page(cache, result, comparison_id, offset, limit):
     summary = result["summary"]
     total = summary["total"] - 1
     if offset and offset >= total:
@@ -213,6 +222,7 @@ def compare_page(cache, root, assembly, names, source, digest, index, model, pee
         block = _read(cache, result["chunks"][i])
         rows.extend(block[max(0, offset - i*100):end - i*100])
     target, counts = summary["target"], summary["counts"]
+    model, peer = summary["model"], target["peer"]
 
     def describe(data):
         if data["kind"] == "error":
@@ -227,4 +237,64 @@ def compare_page(cache, root, assembly, names, source, digest, index, model, pee
                 next_offset=end if end < total else None,
                 report=f"{model} ↔ {peer}. {describe(target['before'])} → {describe(target['after'])}. "
                        f"{verdict}. Новых пересечений {counts['new']}, осталось {counts['remaining']}, "
-                       f"устранено {counts['resolved']}, ошибок {counts['error']}. Копия не создана.")
+                       f"устранено {counts['resolved']}, ошибок {counts['error']}. Копия не создана. "
+                       f"Код сравнения для окна Engenio — {comparison_id}")
+
+
+def reviewed(cache, root, assembly, names, digest, index, model, comparison_id):
+    """Связать отчёт с актуальным проектом, экземпляром и параметрами предпросмотра."""
+    item = _read(cache, comparison_id)
+    if not isinstance(item, dict) or item.get("schema") != "comparison-2":
+        raise ValueError("Нужен новый отчёт сравнения.")
+    summary = item["summary"]
+    key = [summary["candidate_id"], summary["target"]["peer"], summary["min_clearance_mm"],
+           summary["max_axis_offset_mm"]]
+    result = _cached(cache, comparison_id, "comparison-2", key)
+    manifest = _cached(cache, key[0], "variant-1", _identity(root, assembly, names))
+    if (manifest["params"][1:3] != [model, f"{digest}:{index}"]
+            or summary["model"] != model or summary["assembly_id"] != assembly
+            or summary["revision"] != manifest["params"][2] or names.get(index) != model
+            or key[1] == model or key[1] not in names.values()):
+        raise ValueError("Другая версия или экземпляр детали. Повторите сравнение.")
+    return manifest, result
+
+
+def open_review(cache, source, digest, index, manifest, result, comparison_id):
+    bodies = review_bodies(source, digest)
+    params = manifest["params"]
+    with NamedTemporaryFile(suffix=".step", delete=False) as temp:
+        path = Path(temp.name)
+    try:
+        _, stats, data, token = build_variant(bodies[index], params, path)
+    finally:
+        path.unlink(missing_ok=True)
+    if token != manifest["token"]:
+        raise ValueError("Вариант изменился. Повторите предпросмотр.")
+    page = _page(cache, result, comparison_id, 0, 10)
+    blob = cache.put_blob(data, "json", kind="step-inspect")
+    return dict(stats, model=params[1], revision=params[2], faces=params[3], point=params[6],
+                candidate_id=page["candidate_id"], comparison=page, url=f"/obj/{blob}.json")
+
+
+def verify_saved(cache, path, bodies, index, names, manifest, result, stats):
+    """Проверить заново именно тот файл, который попадёт в каталог копии."""
+    from engenio.io.step import _components
+
+    parts = _components(path)
+    if len(parts) != 1:
+        raise ValueError("Копия должна содержать одно тело.")
+    changed = parts[0][0]
+    params = manifest["params"]
+    data = json.dumps(inspect_body(changed), allow_nan=False, separators=(",", ":")).encode()
+    if _fingerprint(params, data) != manifest["token"]:
+        raise ValueError("Копия отличается от предпросмотра.")
+    old = result["summary"]
+    target = next(i for i, name in names.items() if name == old["target"]["peer"])
+    summary, rows = _compare(bodies, index, changed, names, target, params, stats,
+                             old["min_clearance_mm"], old["max_axis_offset_mm"])
+    summary.update(revision=params[2], candidate_id=old["candidate_id"], assembly_id=old["assembly_id"])
+    if (not summary["can_confirm"] or summary != old
+            or len(result["chunks"]) != (len(rows) + 99) // 100
+            or any(_read(cache, key) != rows[i*100:i*100+100] for i, key in enumerate(result["chunks"]))):
+        raise ValueError("Результат проверки изменился. Повторите сравнение.")
+    return rows

@@ -62,7 +62,7 @@ def _model_name(text: str) -> str:
 
 
 def _store_model(root: Path, chosen: str, *, source: Path | None, mesh, meta_extra: dict,
-                 repair_level: str, keep_largest: bool = True) -> dict:
+                 repair_level: str, keep_largest: bool = True, verify_step=None) -> dict:
     """Положить модель в `imported/<chosen>/` ТРАНЗАКЦИЕЙ: исходник, результат
     ремонта и журнал собираются рядом и подменяют прежнее, только когда готово
     целиком.
@@ -121,6 +121,8 @@ def _store_model(root: Path, chosen: str, *, source: Path | None, mesh, meta_ext
             "before": before.as_dict(),
             "after": after.as_dict(),
         }
+        if verify_step is not None:
+            meta.update(verify_step(staging / "source.step"))
         (staging / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -955,9 +957,9 @@ def _copy_stamp(folder):
 @op("step_resize_hole", cli_name="step-resize-hole", group="чужие модели",
     danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Изменить диаметр сквозного отверстия",
-    summary="Сначала получите предпросмотр без preview_id. Только после подтверждения "
-            "пользователя повторите с полученным preview_id для сохранения отдельной "
-            "STEP-копии выбранного тела. Исходная модель и сборка сохраняются.")
+    summary="Сначала получите предпросмотр без preview_id. Для сборки передайте candidate_id в "
+            "step_compare_candidate. Сохранение сборочной детали доступно в окне. Для одиночной модели "
+            "после подтверждения повторите с preview_id.")
 async def step_resize_hole(
     project: Project,
     model: Annotated[str, Arg(help="имя импортированной модели STEP")],
@@ -973,9 +975,9 @@ async def step_resize_hole(
 @op("step_resize_holes", cli_name="step-resize-holes", group="чужие модели",
     danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Изменить диаметр группы сквозных отверстий",
-    summary="Сначала получите предпросмотр без preview_id. Только после подтверждения "
-            "пользователя повторите с полученным preview_id для сохранения отдельной "
-            "STEP-копии выбранного тела. Исходная модель и сборка сохраняются.")
+    summary="Сначала получите предпросмотр без preview_id. Для сборки передайте candidate_id в "
+            "step_compare_candidate. Сохранение сборочной детали доступно в окне. Для одиночной модели "
+            "после подтверждения повторите с preview_id.")
 async def step_resize_holes(
     project: Project,
     model: Annotated[str, Arg(help="имя импортированной модели STEP")],
@@ -991,9 +993,9 @@ async def step_resize_holes(
 @op("step_move_holes", cli_name="step-move-holes", group="чужие модели",
     danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Переместить сквозные отверстия",
-    summary="Общее смещение XYZ в системе STEP поперёк оси каждого отверстия. Сначала получите предпросмотр без preview_id. Только после подтверждения "
-            "пользователя повторите с полученным preview_id для сохранения отдельной "
-            "STEP-копии выбранного тела. Исходная модель и сборка сохраняются.")
+    summary="Общее смещение XYZ в системе STEP поперёк оси каждого отверстия. Сначала получите предпросмотр без preview_id. Для сборки передайте candidate_id в "
+            "step_compare_candidate. Сохранение сборочной детали доступно в окне. Для одиночной модели "
+            "после подтверждения повторите с preview_id.")
 async def step_move_holes(
     project: Project,
     model: Annotated[str, Arg(help="имя импортированной модели STEP")],
@@ -1037,8 +1039,8 @@ async def step_drill_faces(
 @op("step_add_hole", cli_name="step-add-hole", group="чужие модели",
     danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Добавить отверстие STEP",
-    summary="По нормали внутрь первой стенки. Сначала предпросмотр, после подтверждения "
-            "пользователя повторите с preview_id для сохранения копии.")
+    summary="По нормали внутрь первой стенки. Для сборки сравните candidate_id и сохраните через окно. "
+            "Для одиночной модели повторите с preview_id после подтверждения.")
 async def step_add_hole(
     project: Project,
     model: Annotated[str, Arg(help="имя импортированной модели STEP")],
@@ -1059,8 +1061,8 @@ async def step_add_hole(
 @op("step_remove_hole", cli_name="step-remove-hole", group="чужие модели",
     danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Убрать отверстие STEP",
-    summary="Заполнить простое сквозное или глухое отверстие. После подтверждения "
-            "пользователя повторите с preview_id для сохранения копии.")
+    summary="Заполнить простое сквозное или глухое отверстие. Для сборки сравните candidate_id и сохраните через окно. "
+            "Для одиночной модели повторите с preview_id после подтверждения.")
 async def step_remove_hole(
     project: Project,
     model: Annotated[str, Arg(help="имя импортированной модели STEP")],
@@ -1102,6 +1104,99 @@ async def step_compare_candidate(
     return _guard(run)
 
 
+@op("step_open_comparison", cli=False, mcp=False, title="Показать вариант STEP по коду сравнения",
+    summary="По коду сравнения открыть проверенный предпросмотр без записи модели.",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB)
+async def step_open_comparison(project: Project, comparison_id: str) -> dict[str, Any]:
+    from engenio.build.cache import BuildCache
+    from engenio.io.step_candidate import open_review, reviewed
+    from engenio.io.step_report import _read
+
+    def run():
+        root = project_root_only(project)
+        with BuildCache(root / ".engenio" / "cache") as cache:
+            item = _read(cache, comparison_id)
+            if not isinstance(item, dict) or item.get("schema") != "comparison-2":
+                raise ValueError("Нужен код сравнения. Повторите проверку варианта.")
+            model = item["summary"]["model"]
+            _, base, meta, source, digest, index = _step_source(project, model)
+            assembly, names = _assembly_names(root, base, meta, digest)
+            manifest, result = reviewed(cache, root, assembly, names, digest, index, model, comparison_id)
+            return open_review(cache, source, digest, index, manifest, result, comparison_id)
+
+    return _guard(run)
+
+
+@op("step_confirm_candidate", cli=False, mcp=False, title="Подтвердить и сохранить вариант STEP",
+    summary="После подтверждения в окне повторно проверить STEP и записать отдельную копию с отчётом.",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB)
+async def step_confirm_candidate(
+    project: Project, model: str, peer: str, candidate_id: str, comparison_id: str,
+    confirmed: bool, min_clearance_mm: float | None = None, max_axis_offset_mm: float | None = None,
+) -> dict[str, Any]:
+    import hashlib
+    import tempfile
+
+    from engenio.build.cache import BuildCache
+    from engenio.io.step_candidate import build_variant, reviewed, verify_saved
+    from engenio.io.step_review import review_bodies
+
+    def run():
+        if confirmed is not True:
+            raise ValueError("Подтвердите сохранение в окне.")
+        root, base, meta, source, digest, index = _step_source(project, model)
+        if base.is_symlink():
+            raise ValueError("Недопустимый каталог моделей.")
+        assembly, names = _assembly_names(root, base, meta, digest)
+        with BuildCache(root / ".engenio" / "cache") as cache:
+            manifest, result = reviewed(cache, root, assembly, names, digest, index, model, comparison_id)
+            if result["identity"] != [candidate_id, peer, min_clearance_mm, max_axis_offset_mm]:
+                raise ValueError("Вариант, пара или требования изменились. Повторите сравнение.")
+            summary = result["summary"]
+            if not summary["can_confirm"]:
+                raise ValueError("Проверка не позволяет сохранить вариант. Изучите отчёт.")
+            # Повторный клик или доставка того же ответа не создают новую копию.
+            name = model[:44] + "_edit_" + comparison_id[:12]
+            archived = base / (".undo-" + name)
+            if (base / name).exists() or archived.exists() or archived.is_symlink():
+                raise ValueError("Этот вариант уже сохранялся. Проверьте историю правок.")
+            bodies = review_bodies(source, digest)
+            params = manifest["params"]
+            with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as temp:
+                output = Path(temp.name)
+            try:
+                _, stats, _, token = build_variant(bodies[index], params, output)
+                if token != manifest["token"]:
+                    raise ValueError("Вариант изменился. Повторите предпросмотр.")
+                face = params[3][0] if isinstance(params[3], list) else params[3]
+                copy_digest = hashlib.sha256(output.read_bytes()).hexdigest()
+                edit = dict(original=model, revision=params[2], face_index=face, **stats)
+
+                def verify(path):
+                    rows = verify_saved(cache, path, bodies, index, names, manifest, result, stats)
+                    _, current_base, current, _, current_digest, current_index = _step_source(project, model)
+                    if (current_digest != digest or current_index != index or current_base.is_symlink()
+                            or _assembly_names(root, current_base, current, digest) != (assembly, names)
+                            or hashlib.sha256(path.read_bytes()).hexdigest() != copy_digest):
+                        raise ValueError("Сборка или копия изменилась во время проверки.")
+                    reviewed(cache, root, assembly, names, digest, index, model, comparison_id)
+                    receipt = dict(summary, comparison_id=comparison_id, preview_id=token,
+                                   saved=True, can_confirm=False, copy_digest=copy_digest,
+                                   instance_index=index, confirmed_in_window=True)
+                    return dict(step_comparison=receipt, step_neighbors=rows)
+
+                stored = _store_model(root, name, source=output, mesh=None, repair_level="none",
+                                      meta_extra=dict(source=name + ".step", digest=copy_digest, step_resize=edit),
+                                      verify_step=verify)
+                return dict(copy=name, undo_id=_copy_stamp(stored["folder"]), saved=True,
+                            comparison_id=comparison_id, path=f"imported/{name}/source.step",
+                            report=f"Вариант повторно проверен. Копия {name} и отчёт сохранены.")
+            finally:
+                output.unlink(missing_ok=True)
+
+    return _guard(run)
+
+
 def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, min_wall_mm,
                action="resize", point=None, depth_mm=0.):
     import hashlib
@@ -1114,6 +1209,8 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
 
     def run():
         root, base, meta, source, digest, index = _step_source(project, model)
+        if preview_id and meta.get("assembly_id"):
+            raise ValueError("Для сборки сравните вариант и подтвердите сохранение в окне Engenio.")
         if revision != f"{digest}:{index}" or base.is_symlink():
             raise ValueError("Источник изменился. Повторите анализ.")
         bodies = review_bodies(source, digest)
@@ -1128,9 +1225,9 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
                 extra = {}
                 with BuildCache(root / ".engenio" / "cache") as cache:
                     blob = cache.put_blob(data, "json", kind="step-inspect")
-                    if meta.get("assembly_id") and len(bodies) > 1:
+                    if meta.get("assembly_id"):
                         assembly, names = _assembly_names(root, base, meta, digest)
-                        if set(names) == set(range(len(bodies))):
+                        if len(bodies) > 1 and set(names) == set(range(len(bodies))):
                             extra["candidate_id"] = remember(cache, root, assembly, names, params, token)
                         else:
                             extra["comparison_error"] = "Неполная сборка. Сравнение недоступно."
@@ -1145,7 +1242,9 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
                              "resize": f"Ø{stats['old_mm']:g} → Ø{diameter_mm:g} мм"}[action]
                     label += f". Глубина {stats['depth_mm']:g} мм."
                 return dict(stats, **extra, preview_id=token, url=f"/obj/{blob}.json",
-                            report=f"Предпросмотр. {label} Для сохранения копии требуется подтверждение.")
+                            report=f"Предпросмотр. {label} " + (
+                                "Сравните вариант и подтвердите запись в окне." if meta.get("assembly_id")
+                                else "Для сохранения копии требуется подтверждение."))
             if token != preview_id:
                 raise ValueError("Предпросмотр не совпадает. Повторите проверку.")
             name = model[:44] + "_edit_" + uuid4().hex[:12]
@@ -1206,13 +1305,14 @@ def _resize_record(folder, model):
     edit = meta["step_resize"]
     if meta["name"] != model:
         raise ValueError("Имя копии изменилось.")
+    comparison = meta.get("step_comparison")
     if edit.get("action") == "move":
-        return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+        return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"], comparison=comparison,
                     action="move", members=edit["members"], offset_mm=edit["offset_mm"])
     if edit.get("action") == "batch":
-        return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+        return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"], comparison=comparison,
                     action="batch", members=edit["members"], new_mm=edit["new_mm"])
-    return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+    return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"], comparison=comparison,
                 action=edit.get("action", "resize"), depth_mm=edit["depth_mm"],
                 old_mm=edit["old_mm"], new_mm=edit["new_mm"], face_index=edit["face_index"])
 
