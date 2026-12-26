@@ -304,6 +304,29 @@ def _body_relation(a, b):
     return {"kind": "contact", "value": 0}
 
 
+def face_page(body, peer, offset, limit):
+    """Тот же порядок, что у inspect_body. Триангуляция не требуется."""
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    rows = []
+    count = 0
+    for owner, solid in enumerate([body] if peer is None else [body, peer]):
+        it = TopExp_Explorer(solid, TopAbs_FACE)
+        while it.More():
+            if offset <= count < offset + limit:
+                info = _surface(TopoDS.Face_s(it.Current()))
+                rows.append(dict(info, face_index=count, owner="peer" if owner else "model"))
+            count += 1
+            it.Next()
+    if offset and offset >= count:
+        raise ValueError("Нет такой страницы граней.")
+    end = offset + len(rows)
+    return dict(items=rows, face_count=count, offset=offset, next_offset=end if end < count else None,
+                units=dict(area="мм²", radius="мм", major="мм", axis_point="мм", cone="°"))
+
+
 def inspect_body(body, first=-1, second=-1, peer=None):
     """Порядок граней в сетке и при повторном выборе совпадает для обоих тел."""
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape

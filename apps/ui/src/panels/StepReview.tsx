@@ -6,6 +6,11 @@ type Kind = "within" | "overlap" | "gap" | "contact" | "error";
 type Selection = { model: string; peer: string };
 interface Report {
   counts: Record<Kind, number>;
+  report_id: string;
+  kind: Kind | "all";
+  offset: number;
+  matched: number;
+  next_offset: number | null;
   total: number;
   tolerance_mm3: number;
   exact: number;
@@ -29,15 +34,20 @@ export function StepReview({ project, model, count, busy, open }: {
   const validTolerance = /^\d+(?:[.,]\d+)?$/.test(tolerance.trim()) && Number.isFinite(tolerance_mm3);
   const valid = /^\d+(?:[.,]\d+)?$/.test(input.trim()) && Number.isFinite(clearance);
 
-  async function check() {
+  const pageSize = 25;
+  async function check(page?: { id: string; kind: Report["kind"]; offset: number }) {
     setRunning(true);
     setError("");
-    setReport(undefined);
+    if (!page) setReport(undefined);
     try {
-      const { result } = await runOp<Report>("step_assembly_check", { project, model: model.name, clearance, tolerance_mm3 });
+      const { result } = await runOp<Report>("step_assembly_check", {
+        project, model: model.name, clearance, tolerance_mm3, limit: pageSize,
+        ...(page && { report_id: page.id, kind: page.kind, offset: page.offset }),
+      });
       if (result.error) throw new Error(result.error);
       setReport(result);
     } catch (e) {
+      setReport(undefined);
       setError(String(e));
     } finally {
       setRunning(false);
@@ -64,7 +74,7 @@ export function StepReview({ project, model, count, busy, open }: {
         }} />
     </label>
     {(!valid || !validTolerance) && <div role="alert">Введите число от 0, например 0,25.</div>}
-    <button disabled={busy || running || !valid || !validTolerance} onClick={check}>
+    <button disabled={busy || running || !valid || !validTolerance} onClick={() => void check()}>
       {running ? "Проверяю…" : "Проверить сборку"}
     </button>
     {error && <div className="alert">{error}</div>}
@@ -73,11 +83,29 @@ export function StepReview({ project, model, count, busy, open }: {
       <p>Пересечения {report.counts.overlap} · Касания {report.counts.contact} · Зазоры {report.counts.gap}</p>
       {report.tolerance_mm3 > 0 && <p>В пределах допуска · {report.counts.within}</p>}
       {report.counts.error > 0 && <div className="alert">Не удалось проверить пар — {report.counts.error}</div>}
-      {Object.values(report.counts).reduce((a, b) => a + b, 0) > report.pairs.length &&
-        <p>Показаны первые {report.pairs.length} пар. Итоги учитывают все пары.</p>}
-      <div style={{ display: "grid", gap: 4, maxHeight: 260, overflowY: "auto" }}>
+      <label>Категория пар
+        <select className="field" disabled={busy || running} value={report.kind}
+          onChange={event => void check({ id: report.report_id, kind: event.target.value as Report["kind"], offset: 0 })}>
+          <option value="all">Все результаты</option>
+          {(Object.keys(labels) as Kind[]).filter(k => report.counts[k] > 0).map(k =>
+            <option key={k} value={k}>{labels[k]} · {report.counts[k]}</option>)}
+        </select>
+      </label>
+      {report.matched === 0 && <p>Нет пар по заданным условиям.</p>}
+      {report.matched > pageSize && <div className="row">
+        <button disabled={busy || running || report.offset === 0}
+          onClick={() => void check({ id: report.report_id, kind: report.kind, offset: report.offset - pageSize })}>
+          Назад
+        </button>
+        <span>{report.offset + 1}–{report.offset + report.pairs.length} из {report.matched}</span>
+        <button disabled={busy || running || report.next_offset == null}
+          onClick={() => void check({ id: report.report_id, kind: report.kind, offset: report.next_offset! })}>
+          Далее
+        </button>
+      </div>}
+      <div key={report.kind + report.offset} style={{ display: "grid", gap: 4, maxHeight: 260, overflowY: "auto" }}>
         {report.pairs.map(({ model, peer, kind, value }) =>
-          <button key={JSON.stringify([model, peer])} disabled={busy} onClick={() => open({ model, peer })}
+          <button key={JSON.stringify([model, peer])} disabled={busy || running} onClick={() => open({ model, peer })}
             style={{ whiteSpace: "normal", overflowWrap: "anywhere", height: "auto" }}>
             {model} ↔ {peer} · {labels[kind]}
             {value != null && kind !== "contact" && " " + number.format(value) + (kind === "gap" ? " мм" : " мм³")}

@@ -146,7 +146,7 @@ def _candidates(bodies, margin):
                 yield i, j
 
 
-def check_assembly(bodies, names, clearance, tolerance_mm3=0.0):
+def check_assembly(bodies, names, clearance, tolerance_mm3=0.0, *, emit=None):
     from OCP.Precision import Precision
 
     if not math.isfinite(tolerance_mm3) or tolerance_mm3 < 0:
@@ -174,7 +174,9 @@ def check_assembly(bodies, names, clearance, tolerance_mm3=0.0):
         if kind == "overlap" and value <= tolerance_mm3:
             kind = "within"
         counts[kind] += 1
-        if len(rows[kind]) < _LIMIT:
+        if emit is not None:
+            emit(kind, i, j, value)
+        elif len(rows[kind]) < _LIMIT:
             rows[kind].append(dict(model=names[i], peer=names[j], kind=kind, value=value))
     n = len(bodies)
     return dict(total=n * (n - 1) // 2, exact=exact, tolerance_mm3=tolerance_mm3, counts=counts,

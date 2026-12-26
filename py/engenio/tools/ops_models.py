@@ -717,19 +717,26 @@ def _step_source(project, model):
     return root, base, meta, source, digest, index
 
 
-@op("step_assembly_check", cli=False, mcp=False, group="чужие модели",
+@op("step_assembly_check", cli_name="step-assembly-check", group="чужие модели",
     isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Проверить сборку STEP",
-    summary="Пересечения, касания и зазоры до заданного порога в исходной сборке.")
+    summary="Проверка исходной STEP-сборки до правок сцены. Для продолжения передайте report_id, "
+            "те же пороги и offset=next_offset. Ошибки пар означают неполную проверку. "
+            "Для отдельной пары без порога используйте step_measure_pair.")
 async def step_assembly_check(
     project: Project,
     model: Annotated[str, Arg(help="компонент сборки STEP")],
     clearance: Annotated[float, Arg(help="максимальный зазор, мм")] = 0.0,
     tolerance_mm3: Annotated[float, Arg(help="допуск объёма пересечения пары, мм³")] = 0.0,
+    report_id: Annotated[str, Arg(help="отчёт первой страницы, действует до 24 ч")] = "",
+    offset: Annotated[int, Arg(help="смещение от начала списка по фильтру")] = 0,
+    limit: Annotated[int, Arg(help="строк на странице, 1–100")] = 25,
+    kind: Annotated[Literal["all", "overlap", "contact", "gap", "within", "error"],
+                    Arg(help="категория пар")] = "all",
 ) -> dict[str, Any]:
     import json
     from engenio.build.imported import NAME_RE, imported_names
-    from engenio.io.step_review import check_assembly, review_bodies
+    from engenio.io.step_report import assembly_page
 
     def run():
         root, base, meta, source, digest, _ = _step_source(project, model)
@@ -753,7 +760,8 @@ async def step_assembly_check(
                     or index in names or not sibling.get("step")):
                 raise ValueError("Несогласованные данные сборки. Повторите импорт STEP.")
             names[index] = name
-        return check_assembly(review_bodies(source, digest), names, clearance, tolerance_mm3)
+        return assembly_page(root, source, digest, assembly, names, clearance, tolerance_mm3,
+                             report_id, offset, limit, kind)
 
     return _guard(run)
 
@@ -794,6 +802,102 @@ async def step_holes(
     return _guard(run)
 
 
+def _inspection(project, model, peer, revision, require_revision=False):
+    import json
+    from engenio.build.imported import NAME_RE
+    from engenio.io.step_review import review_bodies
+
+    root, base, meta, source, digest, index = _step_source(project, model)
+    version = f"{digest}:{index}"
+    other = None
+    if peer:
+        if not NAME_RE.fullmatch(peer):
+            raise ValueError("Недопустимое имя второй модели.")
+        path = (base / peer / "meta.json").resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("Описание модели вне проекта.")
+        sibling = json.loads(path.read_text(encoding="utf-8"))
+        if (not meta.get("assembly_id") or meta["assembly_id"] != sibling.get("assembly_id")
+                or sibling.get("file_digest") != digest):
+            raise ValueError("Выберите вторую деталь из той же сборки STEP.")
+        other = sibling["object"]["index"]
+        if not isinstance(other, int) or other == index:
+            raise ValueError("Нужны два разных компонента.")
+        version += f":{other}"
+    if (require_revision or revision) and revision != version:
+        raise ValueError("Модель изменилась. Откройте измерения заново.")
+    bodies = review_bodies(source, digest)
+    if not 0 <= index < len(bodies):
+        raise ValueError("Компонент не найден в STEP.")
+    if other is not None and not 0 <= other < len(bodies):
+        raise ValueError("Второй компонент не найден в STEP.")
+    return root, version, bodies[index], bodies[other] if other is not None else None
+
+
+@op("step_face_summary", cli_name="step-face-summary", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Грани исходного STEP",
+    summary="Грани без сетки. Для двух тел передайте peer. Индексы с нуля общие для этой "
+            "упорядоченной пары. Передайте те же model, peer и revision в step_measure_pair. "
+            "Внутренний цилиндр не доказывает отверстие, используйте step_holes.")
+async def step_face_summary(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    peer: Annotated[str, Arg(help="второй компонент исходной сборки")] = "",
+    revision: Annotated[str, Arg(help="revision первой страницы")] = "",
+    offset: Annotated[int, Arg(help="индекс первой грани")] = 0,
+    limit: Annotated[int, Arg(help="число граней, 1–50")] = 20,
+) -> dict[str, Any]:
+    from engenio.io.step import face_page
+
+    def run():
+        if offset < 0 or not 1 <= limit <= 50:
+            raise ValueError("Укажите offset от нуля и limit от 1 до 50.")
+        _, version, body, other = _inspection(project, model, peer, revision, offset != 0)
+        page = face_page(body, other, offset, limit)
+        return dict(page, model=model, peer=peer, revision=version, scope="step_source_positions",
+                    report=f"Граней {page['face_count']}. Индексы с нуля. Длины в мм, площади в мм². "
+                           "Для параметров граней используйте --json.")
+
+    return _guard(run)
+
+
+@op("step_measure_pair", cli_name="step-measure-pair", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Измерить пару тел или граней STEP",
+    summary="Без индексов измеряет два тела исходной STEP-сборки без порога поиска. "
+            "Для двух граней передайте first, second и revision из step_face_summary "
+            "с тем же порядком тел. Расстояние между гранями не определяет пересечение тел.")
+async def step_measure_pair(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    peer: Annotated[str, Arg(help="второй компонент исходной сборки")] = "",
+    first: Annotated[int, Arg(help="индекс первой грани")] = -1,
+    second: Annotated[int, Arg(help="индекс второй грани")] = -1,
+    revision: Annotated[str, Arg(help="обязательно для измерения граней")] = "",
+) -> dict[str, Any]:
+    from engenio.io.step import _body_relation, inspect_body
+
+    def run():
+        faces = first != -1 or second != -1
+        _, version, body, other = _inspection(project, model, peer, revision, faces)
+        info = dict(model=model, peer=peer, revision=version, scope="step_source_positions")
+        if faces:
+            data = inspect_body(body, first, second, other)
+            return dict(info, first=first, second=second, measurement=data,
+                        units=dict(distance="мм", points="мм", axis_offset="мм", angle="°"),
+                        report=f"Расстояние между гранями {data['distance']:.9g} мм. Подробности в --json.")
+        if other is None:
+            raise ValueError("Для сравнения тел передайте peer. Для граней нужны два индекса и revision.")
+        relation = _body_relation(body, other)
+        label, unit = {"overlap": ("Пересечение", "мм³"), "gap": ("Зазор", "мм"),
+                       "contact": ("Касание", "мм")}[relation["kind"]]
+        return dict(info, relation=dict(relation, unit=unit), points_unit="мм",
+                    report=f"{label} {relation['value']:.9g} {unit} в исходном STEP.")
+
+    return _guard(run)
+
+
 @op("step_inspect", cli=False, mcp=False, group="чужие модели",
     isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Измерить грани STEP",
@@ -808,38 +912,12 @@ async def step_inspect(
 ) -> dict[str, Any]:
     import json
     from engenio.build.cache import BuildCache
-    from engenio.build.imported import NAME_RE
     from engenio.io.step import inspect_body
-    from engenio.io.step_review import review_bodies
 
     def run():
-        root, base, meta, source, digest, index = _step_source(project, model)
-        version = f"{digest}:{index}"
-        other = None
-        if peer:
-            if not NAME_RE.fullmatch(peer):
-                raise ValueError("Недопустимое имя второй модели.")
-            path = (base / peer / "meta.json").resolve()
-            if not path.is_relative_to(root):
-                raise ValueError("Описание модели вне проекта.")
-            sibling = json.loads(path.read_text(encoding="utf-8"))
-            if (not meta.get("assembly_id") or meta["assembly_id"] != sibling.get("assembly_id")
-                    or sibling.get("file_digest") != digest):
-                raise ValueError("Выберите вторую деталь из той же сборки STEP.")
-            other = sibling["object"]["index"]
-            if not isinstance(other, int) or other == index:
-                raise ValueError("Нужны два разных компонента.")
-            version += f":{other}"
         preview = first == second == -1
-        if not preview and revision != version:
-            raise ValueError("Модель изменилась. Откройте измерения заново.")
-        bodies = review_bodies(source, digest)
-        if not 0 <= index < len(bodies):
-            raise ValueError("Компонент не найден в STEP.")
-        if other is not None and not 0 <= other < len(bodies):
-            raise ValueError("Второй компонент не найден в STEP.")
-        data = inspect_body(bodies[index], first, second,
-                            bodies[other] if other is not None else None)
+        root, version, body, other = _inspection(project, model, peer, revision, not preview)
+        data = inspect_body(body, first, second, other)
         if not preview:
             return data
         with BuildCache(root / ".engenio" / "cache") as cache:
