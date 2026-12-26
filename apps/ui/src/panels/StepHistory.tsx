@@ -1,9 +1,11 @@
 import { useState } from "react";
+import { StepAssessment, type ComparisonSummary } from "./StepCompare";
 import { useDoc } from "../store/doc";
 import { runOp } from "../transport/client";
 
 type Member = { face_index: number; old_mm: number };
 type Edit = {
+  comparison?: ComparisonSummary & { instance_index: number; revision: string; assembly_id: string };
   model: string; original: string; time: string;
   undo_id: string; undone: boolean;
 } & ({ action: "batch"; members: Member[]; new_mm: number }
@@ -60,6 +62,14 @@ export function StepHistory({ project, busy }: { project: string; busy: boolean 
             edit.action === "remove" ? `Удаление Ø${edit.old_mm}` : `Ø ${edit.old_mm} → ${edit.new_mm}`} мм</span>
           </>}
           <span>{edit.model} · {edit.undone ? "отменено" : "сохранено"}</span>
+          {edit.comparison && <details>
+            <summary>Отчёт при сохранении · {edit.comparison.target.peer}</summary>
+            <div className="cad-face">
+              <span>Экземпляр №{edit.comparison.instance_index + 1} · сборка {edit.comparison.assembly_id}</span>
+              <span>Версия {edit.comparison.revision}</span>
+              <StepAssessment result={edit.comparison} />
+            </div>
+          </details>}
           <span className="sub">{new Date(edit.time).toLocaleString("ru-RU")}</span>
           <button disabled={busy || running} onClick={() => void refresh(edit)}>
             {edit.undone ? "Вернуть копию" : "Отменить сохранение"}

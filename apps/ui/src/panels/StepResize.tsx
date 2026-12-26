@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { StepCompare } from "./StepCompare";
+import { StepCompare, type Result, type Saved } from "./StepCompare";
 import { useDoc } from "../store/doc";
 import { endpoint } from "../transport/endpoint";
 import { runOp } from "../transport/client";
@@ -7,19 +7,29 @@ import { mountStep, type StepData } from "../viewport/stepView";
 
 interface Preview {
   url: string;
-  preview_id: string;
+  preview_id?: string;
   candidate_id?: string;
   comparison_error?: string;
   new_mm: number;
   depth_mm?: number;
   result_faces?: number[];
-  members?: { face_index: number; depth_mm: number; wall_mm: number }[];
+  members?: { face_index: number; old_mm: number; depth_mm: number; wall_mm: number }[];
   wall_mm?: number;
   result_face: number;
   volume_change_mm3: number;
   data: StepData;
 }
-interface Saved { copy: string; path: string; undo_id: string }
+interface Proposal extends Preview {
+  model: string;
+  revision: string;
+  faces: number | number[];
+  action: "batch" | "resize" | "move" | "add" | "remove";
+  comparison: Result;
+  old_mm?: number;
+  offset_mm?: number[];
+  point?: number[];
+  min_wall_mm?: number;
+}
 
 async function operation<T>(name: string, args: Record<string, unknown>) {
   const { result } = await runOp<T & { error?: string }>(name, args);
@@ -27,7 +37,51 @@ async function operation<T>(name: string, args: Record<string, unknown>) {
   return result;
 }
 
-export function StepResize({ project, model, revision, face, diameter, batch, point, action = "resize", close }: {
+async function loadMesh(result: { url: string }): Promise<StepData> {
+  if (!/^\/obj\/[a-f0-9]{64}\.json$/.test(result.url)) throw new Error("Нет данных STEP.");
+  const { token } = await endpoint();
+  const response = await fetch(result.url, { headers: { "X-Engenio-Token": token } });
+  if (!response.ok) throw new Error("Не удалось открыть предпросмотр.");
+  return response.json();
+}
+
+export function StepProposal({ project, busy }: { project: string; busy: boolean }) {
+  const [code, setCode] = useState("");
+  const [proposal, setProposal] = useState<Proposal>();
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
+  async function show() {
+    setRunning(true);
+    setError("");
+    try {
+      const reply = await operation<Omit<Proposal, "data">>("step_open_comparison", {
+        project, comparison_id: code.trim(),
+      });
+      setProposal({ ...reply, data: await loadMesh(reply) });
+    } catch (e) { setError(String(e)); }
+    finally { setRunning(false); }
+  }
+  return <details className="cad-face">
+    <summary>Вариант STEP от ИИ</summary>
+    <label>Код сравнения
+      <input className="field" style={{ width: "100%" }} placeholder="comparison_id"
+        disabled={running} value={code} onChange={e => { setCode(e.target.value); setError(""); }} />
+    </label>
+    <button disabled={busy || running || !/^[0-9a-f]{64}$/.test(code.trim())} onClick={() => void show()}>
+      {running ? "Открываю…" : "Показать вариант"}
+    </button>
+    {error && <div role="alert" className="alert">{error}</div>}
+    {proposal && <StepResize project={project} model={proposal.model} revision={proposal.revision}
+      action={proposal.action === "batch" ? "resize" : proposal.action}
+      face={Array.isArray(proposal.faces) ? proposal.faces[0] : proposal.faces}
+      diameter={proposal.old_mm ?? 0} initial={proposal} point={proposal.point}
+      batch={proposal.members?.map(m => ({ face_index: m.face_index, diameter_mm: m.old_mm }))}
+      close={() => setProposal(undefined)} />}
+  </details>;
+}
+
+export function StepResize({ project, model, revision, face, diameter, batch, point, initial, action = "resize", close }: {
+  initial?: Proposal;
   batch?: { face_index: number; diameter_mm: number }[];
   point?: number[]; action?: "add" | "resize" | "remove" | "move";
   project: string; model: string; revision: string; face: number; diameter: number; close: () => void;
@@ -37,12 +91,12 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
   const adding = action === "add", removing = action === "remove";
   const moving = action === "move";
   const title = moving ? "Переместить отверстия" : batch ? "Изменить диаметр группы" : adding ? "Добавить отверстие" : removing ? "Убрать отверстие" : "Изменить диаметр";
-  const [coords, setCoords] = useState(() => (moving ? [0, 0, 0] : point ?? []).map(n => String(Number(n.toFixed(7)))));
+  const [coords, setCoords] = useState(() => (moving ? initial?.offset_mm ?? [0, 0, 0] : point ?? []).map(n => String(Number(n.toFixed(7)))));
   const [blind, setBlind] = useState(false);
   const [depth, setDepth] = useState("");
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(initial?.new_mm?.toString() ?? "");
   const [minimum, setMinimum] = useState("0,5");
-  const [preview, setPreview] = useState<Preview>();
+  const [preview, setPreview] = useState<Preview | undefined>(initial);
   const [saved, setSaved] = useState<Saved>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -74,7 +128,7 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
       setError(String(e));
       setPreview(undefined);
     }
-  }, [preview]);
+  }, [preview, initial]);
 
   async function act() {
     setBusy(true);
@@ -94,17 +148,13 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
         setInput("");
         await useDoc.getState().loadModels();
         close();
-      } else if (preview) {
+      } else if (preview && !preview.candidate_id && !preview.comparison_error) {
         const copy = await operation<Saved>(name, { ...args, preview_id: preview.preview_id });
         setSaved(copy);
         await useDoc.getState().loadModels();
       } else {
         const result = await operation<Omit<Preview, "data">>(name, args);
-        if (!/^\/obj\/[a-f0-9]{64}\.json$/.test(result.url)) throw new Error("Нет данных STEP.");
-        const { token } = await endpoint();
-        const response = await fetch(result.url, { headers: { "X-Engenio-Token": token } });
-        if (!response.ok) throw new Error("Не удалось открыть предпросмотр.");
-        setPreview({ ...result, data: await response.json() });
+        setPreview({ ...result, data: await loadMesh(result) });
       }
     } catch (e) {
       setError(String(e));
@@ -126,7 +176,12 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
         </div>}
       <aside aria-live="polite">
         <strong>{title}</strong>
-        {(moving || adding) && <>
+        {initial && <>
+          {adding && <span>Центр XYZ ({initial.point?.join(" / ")}) мм</span>}
+          {!!initial.old_mm && <span>Исходный Ø {initial.old_mm} мм</span>}
+          {initial.min_wall_mm != null && <span>Минимальная стенка {initial.min_wall_mm} мм</span>}
+        </>}
+        {!initial && (moving || adding) && <>
           <p>{moving ? "Смещение по осям STEP, мм. Вектор должен быть перпендикулярен оси каждого отверстия."
             : "Центр на выбранной грани в координатах STEP, мм"}</p>
           {coords.map((value, i) => <label key={i}>{"XYZ"[i]}
@@ -138,7 +193,7 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
           </label>)}
           {moving && !valid && <span>Введите ненулевое смещение.</span>}
         </>}
-        {adding && <>
+        {!initial && adding && <>
           <label>Тип отверстия
             <select className="field" style={{ width: "100%" }} value={blind ? "blind" : "through"}
               disabled={busy || !!saved} onChange={(e) => {
@@ -166,9 +221,9 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
               · стенка {preview.members[i].wall_mm.toLocaleString("ru-RU")} мм</>}
           </div>)}
         </details>}
-        {!batch && !adding &&
+        {!initial && !batch && !adding &&
         <span>Исходный Ø {diameter.toLocaleString("ru-RU", { maximumSignificantDigits: 8 })} мм</span>}
-        {!removing && !moving && <>
+        {!initial && !removing && !moving && <>
         <label>Новый диаметр, мм
           <input className="field" style={{ width: "100%" }} inputMode="decimal" value={input}
             disabled={busy || !!saved} onChange={(e) => {
@@ -177,7 +232,7 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
         </label>
         {input && !valid && <span>Введите другой положительный диаметр.</span>}
         </>}
-        {!removing && <>
+        {!initial && !removing && <>
         <label>Минимальная стенка, мм
           <input className="field" style={{ width: "100%" }} inputMode="decimal" value={minimum}
             disabled={busy || !!saved} aria-invalid={!wallValid} onChange={(e) => {
@@ -195,13 +250,16 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
         </section>}
         {preview?.comparison_error && <div role="alert">{preview.comparison_error}</div>}
         {preview?.candidate_id && !saved && <StepCompare key={preview.candidate_id}
-          project={project} model={model} candidate={preview.candidate_id} busy={busy} setBusy={setBusy} />}
+          project={project} model={model} candidate={preview.candidate_id} busy={busy} setBusy={setBusy}
+          initial={initial?.comparison} onSaved={setSaved} />}
         <p>Сохраняется отдельная деталь в «Моделях». Исходная сборка и объекты на столе останутся без изменений.</p>
         {saved && <div style={{ overflowWrap: "anywhere" }}>Копия сохранена в {saved.path}</div>}
         {error && <div role="alert" className="alert">{error}</div>}
-        <button disabled={!valid || !wallValid || (adding && (!validCenter || !validDepth)) || busy} onClick={() => void act()}>
+        {(saved || (!initial && !preview?.candidate_id && !preview?.comparison_error)) &&
+        <button disabled={busy || (!saved && (!valid || !wallValid || (adding && (!validCenter || !validDepth))))}
+          onClick={() => void act()}>
           {busy ? "Выполняю…" : saved ? "Отменить сохранение" : preview ? "Сохранить копию STEP" : "Предпросмотр"}
-        </button>
+        </button>}
       </aside>
     </div>
   </dialog>;

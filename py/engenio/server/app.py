@@ -199,6 +199,8 @@ def create_app(project: str | Path, *, security: ServerSecurity | None = None,
         исполнителя — заголовок, который ставит сам клиент: это перила против
         ошибки агента, а не граница безопасности (граница — токен и петля).
         """
+        if spec.name == "step_confirm_candidate" and actor_of(request.headers) != "user":
+            return JSONResponse({"error": "Подтвердите вариант в окне Engenio."}, status_code=403)
         if not spec.mcp and actor_of(request.headers) == "agent":
             return JSONResponse({"error": f"операция {spec.name!r} — только для окна"},
                                 status_code=403)

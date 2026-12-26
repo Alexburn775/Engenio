@@ -325,7 +325,8 @@ class StepCandidateTests(unittest.TestCase):
         self.assertAlmostEqual(wide["target"]["after"]["value"], .75)
         self.assertEqual(self.compare(max_axis_offset_mm=.1)["assessment"], "outside")
         self.assertEqual(self.compare(min_clearance_mm=None)["assessment"], "review")
-        self.assertFalse(wide["saved"] or wide["can_confirm"])
+        self.assertFalse(wide["saved"])
+        self.assertTrue(wide["can_confirm"])
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.digest)
         self.assertEqual({p.name for p in (self.root / "imported").iterdir()},
                          {"step.sources", "plate", "shaft"})
@@ -439,3 +440,147 @@ class StepCandidateTests(unittest.TestCase):
                                          self.folder, "plate", "shaft", candidate,
                                          "--min-clearance-mm", "0.1", "--json"])
         self.assertEqual(json.loads(output)["target"], target)
+
+    def confirm(self, result, **overrides):
+        from engenio.tools.ops_models import step_confirm_candidate
+
+        args = dict(project=self.folder, model="plate", peer="shaft", confirmed=True,
+                    candidate_id=result["candidate_id"], comparison_id=result["comparison_id"],
+                    min_clearance_mm=result["min_clearance_mm"], max_axis_offset_mm=result["max_axis_offset_mm"])
+        return asyncio.run(step_confirm_candidate(**{**args, **overrides}))
+
+    def test_confirm_copy_receipt_undo_redo_after_cache_loss(self):
+        import shutil
+        from engenio.io.step import _body_relation, _components
+        from engenio.tools.ops_models import (step_open_comparison, step_resize_history,
+                                             step_resize_redo, step_resize_undo)
+
+        self.prepare(self.pin(10.25), self.pin(60))
+        self.variant(8.)
+        result = self.compare(max_axis_offset_mm=.3)
+        shown = asyncio.run(step_open_comparison(self.folder, result["comparison_id"]))
+        self.assertEqual(shown["comparison"]["target"], result["target"])
+        self.assertEqual(shown["new_mm"], 8.)
+        self.assertFalse(list((self.root / "imported").glob("*_edit_*")))
+        saved = self.confirm(result)
+        self.assertTrue(saved.get("saved"), saved)
+        self.assertIn("error", self.confirm(result))
+        path = self.root / saved["path"]
+        content = path.read_bytes()
+        meta = json.loads((path.parent / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["step_neighbors"], result["neighbors"])
+        self.assertEqual(meta["step_comparison"]["copy_digest"], hashlib.sha256(content).hexdigest())
+        pair = _body_relation(_components(path)[0][0], _components(self.source)[1][0])
+        self.assertAlmostEqual(pair["value"], .75)
+        self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.digest)
+        self.assertEqual(len(list((self.root / "imported").glob("*_edit_*"))), 1)
+        undo = self.folder, saved["copy"], saved["undo_id"]
+        self.assertNotIn("error", asyncio.run(step_resize_undo(*undo)))
+        self.assertFalse(path.exists())
+        self.assertIn("error", self.confirm(result))
+        shutil.rmtree(self.root / ".engenio" / "cache")
+        record = asyncio.run(step_resize_history(self.folder))["items"][0]
+        self.assertTrue(record["undone"])
+        self.assertEqual(record["comparison"]["comparison_id"], result["comparison_id"])
+        self.assertEqual(record["comparison"]["target"], result["target"])
+        self.assertEqual(record["comparison"]["instance_index"], 0)
+        self.assertEqual(record["comparison"]["max_axis_offset_mm"], .3)
+        self.assertNotIn("error", asyncio.run(step_resize_redo(*undo)))
+        self.assertEqual(path.read_bytes(), content)
+
+    def test_confirmation_is_bound_to_review_and_not_preview(self):
+        from engenio.tools.ops_models import step_resize_hole
+        from engenio.tools.registry import OPS
+
+        self.prepare(self.pin(10.25), self.pin(60))
+        preview = asyncio.run(step_resize_hole(*self.edit, 8.))
+        self.candidate = preview["candidate_id"]
+        self.assertIn("error", asyncio.run(step_resize_hole(*self.edit, 8., preview["preview_id"])))
+        self.assertFalse(OPS["step_confirm_candidate"].mcp or OPS["step_confirm_candidate"].cli)
+        result = self.compare()
+        for change in (dict(confirmed=False), dict(candidate_id="wrong"), dict(model="neighbor"),
+                       dict(peer="neighbor"), dict(min_clearance_mm=.01), dict(max_axis_offset_mm=.5),
+                       dict(comparison_id=self.candidate)):
+            with self.subTest(change=change):
+                self.assertIn("error", self.confirm(result, **change))
+        with patch("engenio.io.step_candidate._TTL", -1):
+            self.assertIn("error", self.confirm(result))
+        outside = self.compare(max_axis_offset_mm=.15)
+        self.assertFalse(outside["can_confirm"])
+        self.assertIn("error", self.confirm(outside))
+        with patch("engenio.io.step_candidate._body_relation", side_effect=ValueError):
+            failed = self.compare()
+            self.assertFalse(failed["can_confirm"])
+            self.assertIn("error", self.confirm(result))
+        self.assertIn("error", self.confirm(failed))
+        self.source.write_bytes(b"changed")
+        self.assertIn("error", self.confirm(result))
+        self.assertFalse(list((self.root / "imported").glob("*_edit_*")))
+
+    def test_reject_changed_instances_during_confirmation(self):
+        from engenio.io import step_candidate
+
+        self.prepare(self.pin(10.25), self.pin(60))
+        self.variant(8.)
+        result = self.compare()
+        verify = step_candidate.verify_saved
+
+        def replace_neighbor(*args):
+            rows = verify(*args)
+            base = self.root / "imported"
+            (base / "neighbor").rename(base / "changed")
+            return rows
+
+        with patch.object(step_candidate, "verify_saved", side_effect=replace_neighbor):
+            self.assertIn("error", self.confirm(result))
+        self.assertIn("error", self.confirm(result))
+        self.assertFalse(list((self.root / "imported").glob("*_edit_*")))
+
+    def test_conflict_blocks_confirmation(self):
+        self.prepare(self.pin(11.5, 2.6), self.pin(7.6, .35))
+        self.variant(shift=1.5)
+        conflict = self.compare()
+        self.assertFalse(conflict["can_confirm"])
+        self.assertIn("error", self.confirm(conflict))
+        self.assertFalse(list((self.root / "imported").glob("*_edit_*")))
+
+    @unittest.skipUnless(importlib.util.find_spec("fastapi") and importlib.util.find_spec("httpx"),
+                         "Нужны зависимости локального сервера")
+    def test_window_operation_is_not_offered_to_agent_or_external(self):
+        from fastapi.testclient import TestClient
+        from engenio.server.app import create_app
+
+        self.prepare(self.pin(10.25))
+        self.variant(8.)
+        result = self.compare()
+        app = create_app(self.folder)
+        args = dict(model="plate", peer="shaft", candidate_id=self.candidate,
+                    comparison_id=result["comparison_id"], confirmed=True, min_clearance_mm=.1)
+        headers = {"X-Engenio-Client": "1", "X-Engenio-Token": app.state.engenio.security.token}
+        with TestClient(app, base_url="http://127.0.0.1", headers=headers) as client:
+            for actor in ("agent", "external"):
+                h = {"X-Engenio-Actor": actor}
+                direct = client.post("/api/ops/step_confirm_candidate", json=args, headers=h)
+                job = client.post("/api/jobs", json={"op": "step_confirm_candidate", "args": args}, headers=h)
+                self.assertEqual((direct.status_code, job.status_code), (403, 403))
+            self.assertFalse(list((self.root / "imported").glob("*_edit_*")))
+            answer = client.post("/api/ops/step_confirm_candidate", json=args, headers={"X-Engenio-Actor": "user"})
+            self.assertTrue(answer.json()["result"]["saved"], answer.text)
+
+    def test_explicit_review_for_contact_and_boundary(self):
+        self.prepare(self.pin(10.25))
+        self.variant(shift=.25)
+        contact = self.compare(min_clearance_mm=None)
+        self.assertEqual(contact["assessment"], "review")
+        self.assertIn("error", self.confirm(contact, confirmed=False))
+        self.assertFalse(list((self.root / "imported").glob("*_edit_*")))
+        self.variant()
+        edge = self.compare()
+        self.assertEqual(edge["assessment"], "boundary")
+        self.assertIn("error", self.confirm(edge, candidate_id=contact["candidate_id"]))
+        saved = self.confirm(edge)
+        self.assertTrue(saved.get("saved"), saved)
+        receipt = self.root / saved["path"]
+        report = json.loads((receipt.parent / "meta.json").read_text(encoding="utf-8"))["step_comparison"]
+        self.assertEqual(report["assessment"], "boundary")
+        self.assertTrue(report["confirmed_in_window"])
