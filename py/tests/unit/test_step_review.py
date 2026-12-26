@@ -331,6 +331,56 @@ class StepCandidateTests(unittest.TestCase):
         self.assertEqual({p.name for p in (self.root / "imported").iterdir()},
                          {"step.sources", "plate", "shaft"})
 
+    def test_split_shaft_after_step_roundtrip(self):
+        import math
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+        from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+        from engenio.io.step import _components, face_page
+
+        halves = []
+        for sign in (-1, 1):
+            # Одна ось задана с двух противоположных концов вала.
+            axis = gp_Ax2(gp_Pnt(10.25, 10, 5 - 6 * sign), gp_Dir(0, 0, sign), gp_Dir(1, 0, 0))
+            halves.append(BRepPrimAPI_MakeCylinder(axis, 3., 12., math.pi).Shape())
+        self.prepare(BRepAlgoAPI_Fuse(*halves).Shape())
+        shaft = _components(self.source)[1][0]
+        rows = face_page(shaft, None, 0, 20)["items"]
+        self.assertEqual(sum("axis" in row for row in rows), 2)
+        self.variant(8.)
+        result = self.compare(max_axis_offset_mm=.3)
+        self.assertAlmostEqual(result["before_axis_offset_mm"], .25)
+        self.assertAlmostEqual(result["axis_offset_mm"], .25)
+        self.assertEqual(result["assessment"], "within_limits")
+        self.assertEqual(self.compare(max_axis_offset_mm=.2)["assessment"], "outside")
+
+    def test_stepped_shaft_still_needs_review(self):
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+        from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+        axis = gp_Ax2(gp_Pnt(10.25, 10, 10.5), gp_Dir(0, 0, 1))
+        head = BRepPrimAPI_MakeCylinder(axis, 5., 1.).Shape()
+        self.prepare(BRepAlgoAPI_Fuse(self.pin(10.25), head).Shape())
+        self.variant(8.)
+        result = self.compare(max_axis_offset_mm=.3)
+        self.assertEqual(result["assessment"], "axis_unknown")
+        self.assertFalse(result["can_confirm"])
+
+    def test_separate_parallel_shaft_axes_still_need_review(self):
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        from OCP.gp import gp_Pnt
+
+        bridge = BRepPrimAPI_MakeBox(gp_Pnt(9, 9, 10.5), 28, 2, 1).Shape()
+        pair = BRepAlgoAPI_Fuse(bridge, self.pin(10.25)).Shape()
+        self.prepare(BRepAlgoAPI_Fuse(pair, self.pin(35.)).Shape())
+        self.variant(8.)
+        result = self.compare(max_axis_offset_mm=.3)
+        self.assertIsNone(result["axis_offset_mm"])
+        self.assertEqual(result["assessment"], "axis_unknown")
+        self.assertFalse(result["can_confirm"])
+
     def test_new_conflict_and_rotated_instance_match_full_scan(self):
         from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
         from OCP.TopLoc import TopLoc_Location
@@ -516,6 +566,21 @@ class StepCandidateTests(unittest.TestCase):
         self.source.write_bytes(b"changed")
         self.assertIn("error", self.confirm(result))
         self.assertFalse(list((self.root / "imported").glob("*_edit_*")))
+
+    def test_failed_verification_cleans_staging_in_worker(self):
+        from engenio.tools.isolate import run_isolated
+        from engenio.tools.ops_models import FOREIGN_MESH_HEADROOM_MB, step_confirm_candidate
+
+        self.prepare(self.pin(10.25))
+        self.variant(8.)
+        result = self.compare()
+        args = dict(project=self.folder, model="plate", peer="shaft", confirmed=True,
+                    candidate_id=self.candidate, comparison_id=result["comparison_id"], min_clearance_mm=.1)
+        with patch("engenio.io.step_candidate.verify_saved", side_effect=ValueError("test-stop")):
+            failed = run_isolated(step_confirm_candidate, args, headroom_mb=FOREIGN_MESH_HEADROOM_MB)
+        self.assertIn("test-stop", failed["error"])
+        self.assertEqual(list((self.root / "imported").glob("*_edit_*")), [])
+        self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.digest)
 
     def test_reject_changed_instances_during_confirmation(self):
         from engenio.io import step_candidate
