@@ -12,6 +12,8 @@
  * факт, и через месяц надо уметь сравнить с оригиналом.
  */
 import { FileInput, PackageOpen, Ruler } from "lucide-react";
+import { StepHistory } from "./StepHistory";
+import { StepReview } from "./StepReview";
 import { StepInspector } from "./StepInspector";
 import { useEffect, useState } from "react";
 
@@ -29,9 +31,15 @@ const LEVELS: { key: string; label: string; hint: string }[] = [
 ];
 
 export function Models() {
-  const [inspect, setInspect] = useState("");
+  const [inspect, setInspect] = useState<{ model: string; peer?: string }>();
   const project = useDoc((s) => s.project);
   const models = useDoc((s) => s.models);
+  const assemblies = new Map<string, typeof models>();
+  for (const model of models) {
+    if (!model.assembly_id || !model.step) continue;
+    if (!assemblies.has(model.assembly_id)) assemblies.set(model.assembly_id, []);
+    assemblies.get(model.assembly_id)!.push(model);
+  }
   const parts = useDoc((s) => s.parts);
   const ghosts = useDoc((s) => s.ghosts);
   const last = useDoc((s) => s.lastImport);
@@ -48,8 +56,8 @@ export function Models() {
 
   return (
     <>
-      {inspect && <StepInspector key={project + "/" + inspect} model={inspect} project={project}
-        close={() => setInspect("")} />}
+      {inspect && <StepInspector key={project + "/" + inspect.model} model={inspect.model} initialPeer={inspect.peer} project={project}
+        close={() => setInspect(undefined)} />}
       <div className="panel-head">
         <h2>
           Модели <span className="count">{models.length}</span>
@@ -78,6 +86,11 @@ export function Models() {
           </select>
         </div>
 
+        <StepHistory key={project} project={project} busy={busy} />
+        {Array.from(assemblies, ([id, group]) => (
+          <StepReview key={JSON.stringify([project, id, group.map(m => m.name)])}
+            project={project} model={group[0]} count={group.length} busy={busy} open={setInspect} />
+        ))}
         {problem && <div className="alert">{problem}</div>}
 
         {last && (
@@ -160,7 +173,7 @@ export function Models() {
                   <div className="step-stat">Объём, мм³ <strong>{cad.volume_mm3.toLocaleString("ru-RU", { maximumFractionDigits: 3 })}</strong></div>
                   <div className="step-stat">Грани B-Rep <strong>{cad.faces}</strong></div>
                   <div className="sub">Штангенциркуль в сцене работает по сетке. Параметр отклонения при построении — {cad.deflection_mm.toLocaleString("ru-RU")} мм.</div>
-                  <button disabled={busy} onClick={() => setInspect(model.name)}>
+                  <button disabled={busy} onClick={() => setInspect({ model: model.name })}>
                     <Ruler size={15} /> Измерить грани STEP
                   </button>
                   {model.part_names?.map((part) => (

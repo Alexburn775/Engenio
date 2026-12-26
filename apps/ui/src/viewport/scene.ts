@@ -22,6 +22,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
 import { Caliper, type RayHit } from "./caliper";
 import type { Offsets } from "./explode";
+import { PartInstances } from "./instances";
 import { Mover } from "./mover";
 import type { PlacementDTO } from "./placement";
 import { buildPlate, type Plate } from "./plate";
@@ -86,6 +87,7 @@ export class Viewport {
    * версия.
    */
   private pending = new Map<string, string>();
+  private instances = new PartInstances();
   private partRoot = new THREE.Group();
   /**
    * Образцы — отдельно от деталей: они не ловят замер и выделение, не дают
@@ -429,7 +431,7 @@ export class Viewport {
     const heap = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory
       ?.usedJSHeapSize;
     return `[память] геометрий ${info.memory.geometries}, текстур ${info.memory.textures}, `
-      + `программ ${info.programs?.length ?? 0}, деталей ${this.parts.size}, образцов `
+      + `вызовов отрисовки ${info.render.calls}, программ ${info.programs?.length ?? 0}, деталей ${this.parts.size}, образцов `
       + `${this.ghosts.size}, куча ${heap ? Math.round(heap / 1048576) : "?"} МБ`;
   }
 
@@ -523,10 +525,13 @@ export class Viewport {
    * новой версией или удалением детали, по приходу выбрасывается.
    */
   async sync(wanted: PartGeometry[]): Promise<void> {
+    let removed = false;
     const byName = new Map(wanted.map((p) => [p.name, p]));
 
     for (const [name, loaded] of [...this.parts]) {
       if (!byName.has(name)) {
+        this.instances.clear();
+        removed = true;
         this.partRoot.remove(loaded.object);
         disposeTree(loaded.object);
         this.parts.delete(name);
@@ -560,6 +565,7 @@ export class Viewport {
       this.framed = true;
       this.setView("iso");
     }
+    if (jobs.length || removed) this.instances.rebuild(this.partRoot);
     if (jobs.length) this.fitShadow();
     // Геометрия сменилась — сменился и срез. Новая деталь без пересчёта
     // крышки выглядела бы полой.
@@ -585,6 +591,7 @@ export class Viewport {
           this.pending.delete(part.name);
           const previous = this.parts.get(part.name);
           if (previous) {
+            this.instances.clear();
             this.partRoot.remove(previous.object);
             disposeTree(previous.object);
           }
@@ -1279,7 +1286,7 @@ export class Viewport {
     }
     this.renderer.shadowMap.needsUpdate = this.shadowDirty;
     this.shadowDirty = false;
-    this.renderer.render(this.scene, this.camera);
+    this.instances.render(this.scene, this.partRoot, () => this.renderer.render(this.scene, this.camera));
     this.caliper.render(this.scene, this.camera, this.canvas.clientHeight);
     for (const listener of this.cameraListeners) listener(this.camera);
     if (moved) this.schedule();
@@ -1442,6 +1449,7 @@ export class Viewport {
     this.pending.clear();
     window.clearTimeout(this.capTimer);
     this.clearCaps();
+    this.instances.clear();
     this.controls.dispose();
     for (const { object } of this.parts.values()) disposeTree(object);
     this.parts.clear();

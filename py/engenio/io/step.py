@@ -14,7 +14,7 @@ def read_step(path: str | Path):
         from OCP.TopExp import TopExp_Explorer
     except ImportError as exc:
         raise ValueError("Для STEP установите OpenCASCADE из корня Engenio: "
-                         ".venv/bin/python -m pip install 'cadquery-ocp-novtk>=7.9'") from exc
+                         ".venv/bin/python -m pip install 'cadquery-ocp-novtk>=7.9,<8'") from exc
 
     reader = STEPControl_Reader()
     if reader.ReadFile(str(path)) != IFSelect_RetDone:
@@ -36,10 +36,21 @@ def read_step(path: str | Path):
     return _body_data(body)
 
 
-def _body_data(body, regions=None):
+def _body_sizes(body):
     from OCP.Bnd import Bnd_Box
-    from OCP.BRep import BRep_Tool
     from OCP.BRepBndLib import BRepBndLib
+
+    bounds = Bnd_Box()
+    BRepBndLib.AddOptimal_s(body, bounds, False, False)
+    box = bounds.Get()
+    sizes = [box[i + 3] - box[i] for i in range(3)]
+    if not all(math.isfinite(x) and x > 0 for x in sizes):
+        raise ValueError("Неверные габариты тела STEP.")
+    return sizes
+
+
+def _body_data(body, regions=None):
+    from OCP.BRep import BRep_Tool
     from OCP.BRepCheck import BRepCheck_Analyzer
     from OCP.BRepGProp import BRepGProp
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
@@ -52,14 +63,11 @@ def _body_data(body, regions=None):
     if not BRepCheck_Analyzer(body).IsValid():
         raise ValueError("Некорректное тело STEP. Исправьте его в исходной САПР.")
 
-    bounds = Bnd_Box()
-    BRepBndLib.AddOptimal_s(body, bounds, False, False)
-    box = bounds.Get()
-    sizes = [box[i + 3] - box[i] for i in range(3)]
+    sizes = _body_sizes(body)
     props = GProp_GProps()
     BRepGProp.VolumeProperties_s(body, props, True)
     volume = props.Mass()
-    if not all(math.isfinite(x) and x > 0 for x in [*sizes, volume]):
+    if not math.isfinite(volume) or volume <= 0:
         raise ValueError("Неверные габариты или объём тела STEP.")
 
     chord = 0.05
@@ -124,7 +132,7 @@ def _components(path):
         from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool as Tool
     except ImportError as exc:
         raise ValueError("Для STEP установите .venv/bin/python -m pip install "
-                         "'cadquery-ocp-novtk>=7.9'") from exc
+                         "'cadquery-ocp-novtk>=7.9,<8'") from exc
 
     doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
     reader = STEPCAFControl_Reader()
@@ -183,17 +191,55 @@ def _components(path):
     return result
 
 
+def _component_data(path):
+    """Одна локальная сетка на повторяющееся тело в пределах одного импорта."""
+    components = _components(path)
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    shapes = TopTools_IndexedMapOfShape()
+    keys = []
+    remaining = {}
+    for body, _, _ in components:
+        tr = body.Location().Transformation()
+        # Для отражений и масштабирования сохраняем исходный путь OCCT.
+        if tr.IsNegative() or tr.ScaleFactor() != 1.0:
+            keys.append(None)
+            continue
+        # Карта OCCT различает тела по общей топологии, но игнорирует ориентацию.
+        local = body.Located(TopLoc_Location())
+        key = (shapes.Add(local), body.Orientation())
+        keys.append(key)
+        remaining[key] = remaining.get(key, 0) + 1
+
+    cache = {}
+    for (body, groups, title), key in zip(components, keys, strict=True):
+        if key is None or (remaining[key] == 1 and key not in cache):
+            vertices, triangles, info = _body_data(body)
+        else:
+            if key not in cache:
+                cache[key] = _body_data(body.Located(TopLoc_Location()))
+            points, indices, props = cache[key]
+            tr = body.Location().Transformation()
+            matrix = np.array([[tr.Value(i, j) for j in range(1, 5)] for i in range(1, 4)])
+            vertices = points @ matrix[:, :3].T + matrix[:, 3]
+            # Ремонт одной детали не должен затрагивать соседние экземпляры.
+            triangles = indices.copy()
+            # Точные габариты после поворота считаем по телу, а не по сетке.
+            info = dict(props, size_mm=_body_sizes(body))
+            remaining[key] -= 1
+            if not remaining[key]:
+                del cache[key]
+        info.update(groups=groups, label=title)
+        yield vertices, triangles, info
+
+
 def read_components(path):
-    result = []
-    for body, groups, title in _components(path):
-        data = _body_data(body)
-        data[2].update(groups=groups, label=title)
-        result.append(data)
-    return result
+    return list(_component_data(path))
 
 
 def component_meshes(path):
-    return [_mesh(data) for data in read_components(path)]
+    return [_mesh(data) for data in _component_data(path)]
 
 
 def _surface(face):
@@ -203,7 +249,7 @@ def _surface(face):
     from OCP.GeomAbs import (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone,
                              GeomAbs_Sphere, GeomAbs_Torus)
     from OCP.GProp import GProp_GProps
-    from OCP.TopAbs import TopAbs_REVERSED
+    from engenio.io.step_holes import inner_cylinder
 
     props = GProp_GProps()
     BRepGProp.SurfaceProperties_s(face, props)
@@ -214,7 +260,7 @@ def _surface(face):
         info.update(kind="Плоскость", normal=surface.Plane().Axis().Direction().Coord())
     elif kind == GeomAbs_Cylinder:
         cylinder = surface.Cylinder()
-        inside = face.Orientation() == TopAbs_REVERSED
+        inside = inner_cylinder(face, cylinder)
         info.update(kind="Внутренний цилиндр" if inside else "Наружный цилиндр",
                     radius=cylinder.Radius(), axis=cylinder.Axis().Direction().Coord(),
                     axis_point=cylinder.Location().Coord())
@@ -256,6 +302,29 @@ def _body_relation(a, b):
     if d.InnerSolution():
         raise ValueError("Не удалось подтвердить вложение тел.")
     return {"kind": "contact", "value": 0}
+
+
+def face_page(body, peer, offset, limit):
+    """Тот же порядок, что у inspect_body. Триангуляция не требуется."""
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    rows = []
+    count = 0
+    for owner, solid in enumerate([body] if peer is None else [body, peer]):
+        it = TopExp_Explorer(solid, TopAbs_FACE)
+        while it.More():
+            if offset <= count < offset + limit:
+                info = _surface(TopoDS.Face_s(it.Current()))
+                rows.append(dict(info, face_index=count, owner="peer" if owner else "model"))
+            count += 1
+            it.Next()
+    if offset and offset >= count:
+        raise ValueError("Нет такой страницы граней.")
+    end = offset + len(rows)
+    return dict(items=rows, face_count=count, offset=offset, next_offset=end if end < count else None,
+                units=dict(area="мм²", radius="мм", major="мм", axis_point="мм", cone="°"))
 
 
 def inspect_body(body, first=-1, second=-1, peer=None):

@@ -124,8 +124,12 @@ def _store_model(root: Path, chosen: str, *, source: Path | None, mesh, meta_ext
         (staging / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        if "step_resize" in meta_extra:
+            (staging / ".resize-stamp").write_text(_copy_stamp(staging), encoding="ascii")
+            if folder.exists() or folder.is_symlink():
+                raise ValueError("Имя копии занято.")
         retired = None
-        if folder.exists():
+        if "step_resize" not in meta_extra and folder.exists():
             retired = folder.with_name(f".{chosen}.прежний")
             shutil.rmtree(retired, ignore_errors=True)
             folder.rename(retired)
@@ -680,6 +684,220 @@ async def font_add(
     return _guard(run)
 
 
+def _step_source(project, model):
+    import hashlib
+    import json
+    from engenio.build.imported import NAME_RE, imported_dir
+
+    root = project_root_only(project)
+    if not NAME_RE.fullmatch(model):
+        raise ValueError("Недопустимое имя модели.")
+    base = imported_dir(root)
+    folder = base / model
+    meta_path = (folder / "meta.json").resolve()
+    if not meta_path.is_relative_to(root):
+        raise ValueError("Описание модели вне проекта.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not meta.get("step"):
+        raise ValueError("Выберите модель STEP.")
+    digest = meta.get("file_digest", meta["digest"])
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Повреждено описание STEP.")
+    if "file_digest" in meta:
+        source = base / "step.sources" / f"{digest}.step"
+        index = meta["object"]["index"]
+    else:
+        source = folder / "source.step"
+        if not source.is_file():
+            source = folder / "source.stp"
+        index = 0
+    source = source.resolve()
+    if not source.is_relative_to(root) or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+        raise ValueError("Исходник STEP изменён. Повторите импорт.")
+    return root, base, meta, source, digest, index
+
+
+@op("step_assembly_check", cli_name="step-assembly-check", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Проверить сборку STEP",
+    summary="Проверка исходной STEP-сборки до правок сцены. Для продолжения передайте report_id, "
+            "те же пороги и offset=next_offset. Ошибки пар означают неполную проверку. "
+            "Для отдельной пары без порога используйте step_measure_pair.")
+async def step_assembly_check(
+    project: Project,
+    model: Annotated[str, Arg(help="компонент сборки STEP")],
+    clearance: Annotated[float, Arg(help="максимальный зазор, мм")] = 0.0,
+    tolerance_mm3: Annotated[float, Arg(help="допуск объёма пересечения пары, мм³")] = 0.0,
+    report_id: Annotated[str, Arg(help="отчёт первой страницы, действует до 24 ч")] = "",
+    offset: Annotated[int, Arg(help="смещение от начала списка по фильтру")] = 0,
+    limit: Annotated[int, Arg(help="строк на странице, 1–100")] = 25,
+    kind: Annotated[Literal["all", "overlap", "contact", "gap", "within", "error"],
+                    Arg(help="категория пар")] = "all",
+) -> dict[str, Any]:
+    import json
+    from engenio.build.imported import NAME_RE, imported_names
+    from engenio.io.step_report import assembly_page
+
+    def run():
+        root, base, meta, source, digest, _ = _step_source(project, model)
+        assembly = meta.get("assembly_id")
+        if not assembly or "file_digest" not in meta:
+            raise ValueError("Выберите сборку STEP.")
+        names = {}
+        for name in imported_names(root):
+            path = (base / name / "meta.json").resolve()
+            if not path.is_relative_to(root) or not NAME_RE.fullmatch(name):
+                continue
+            try:
+                sibling = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                # Отсутствие нужного индекса обнаружит check_assembly.
+                continue
+            if not isinstance(sibling, dict) or sibling.get("assembly_id") != assembly:
+                continue
+            index = sibling["object"]["index"]
+            if (sibling.get("file_digest") != digest or type(index) is not int
+                    or index in names or not sibling.get("step")):
+                raise ValueError("Несогласованные данные сборки. Повторите импорт STEP.")
+            names[index] = name
+        return assembly_page(root, source, digest, assembly, names, clearance, tolerance_mm3,
+                             report_id, offset, limit, kind)
+
+    return _guard(run)
+
+
+@op("step_holes", cli_name="step-holes", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Распознать отверстия STEP",
+    summary="Геометрия простых сквозных и глухих отверстий исходного STEP, "
+            "а также неоднозначные внутренние цилиндры. Размеры в мм, "
+            "face_indices содержит индексы исходных граней с нуля, назначение не определяется. Результат постраничный.")
+async def step_holes(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    offset: Annotated[int, Arg(help="пропустить столько групп цилиндрических граней")] = 0,
+    limit: Annotated[int, Arg(help="максимум групп в ответе, от 1 до 100")] = 50,
+    revision: Annotated[str, Arg(help="версия тела из предыдущего ответа при продолжении анализа")] = "",
+) -> dict[str, Any]:
+    from engenio.io.step_holes import find_holes
+    from engenio.io.step_review import review_bodies
+
+    def run():
+        _, _, _, source, digest, index = _step_source(project, model)
+        version = f"{digest}:{index}"
+        if revision and revision != version:
+            raise ValueError("Модель изменилась. Начните анализ заново.")
+        bodies = review_bodies(source, digest)
+        if type(index) is not int or not 0 <= index < len(bodies):
+            raise ValueError("Компонент не найден в STEP.")
+        result = find_holes(bodies[index], offset, limit)
+        found = sum(row["kind"] != "candidate" for row in result["items"])
+        candidates = len(result["items"]) - found
+        return dict(result, model=model, revision=version, scope="original_step_body",
+                    report=(f"{model}: простых отверстий на странице {found}, "
+                            f"неоднозначных цилиндров {candidates}. "
+                            f"Всего внутренних цилиндрических граней {result['inner_cylinder_faces']}. "
+                            "Анализ исходной геометрии, не полный перечень отверстий."))
+
+    return _guard(run)
+
+
+def _inspection(project, model, peer, revision, require_revision=False):
+    import json
+    from engenio.build.imported import NAME_RE
+    from engenio.io.step_review import review_bodies
+
+    root, base, meta, source, digest, index = _step_source(project, model)
+    version = f"{digest}:{index}"
+    other = None
+    if peer:
+        if not NAME_RE.fullmatch(peer):
+            raise ValueError("Недопустимое имя второй модели.")
+        path = (base / peer / "meta.json").resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("Описание модели вне проекта.")
+        sibling = json.loads(path.read_text(encoding="utf-8"))
+        if (not meta.get("assembly_id") or meta["assembly_id"] != sibling.get("assembly_id")
+                or sibling.get("file_digest") != digest):
+            raise ValueError("Выберите вторую деталь из той же сборки STEP.")
+        other = sibling["object"]["index"]
+        if not isinstance(other, int) or other == index:
+            raise ValueError("Нужны два разных компонента.")
+        version += f":{other}"
+    if (require_revision or revision) and revision != version:
+        raise ValueError("Модель изменилась. Откройте измерения заново.")
+    bodies = review_bodies(source, digest)
+    if not 0 <= index < len(bodies):
+        raise ValueError("Компонент не найден в STEP.")
+    if other is not None and not 0 <= other < len(bodies):
+        raise ValueError("Второй компонент не найден в STEP.")
+    return root, version, bodies[index], bodies[other] if other is not None else None
+
+
+@op("step_face_summary", cli_name="step-face-summary", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Грани исходного STEP",
+    summary="Грани без сетки. Для двух тел передайте peer. Индексы с нуля общие для этой "
+            "упорядоченной пары. Передайте те же model, peer и revision в step_measure_pair. "
+            "Внутренний цилиндр не доказывает отверстие, используйте step_holes.")
+async def step_face_summary(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    peer: Annotated[str, Arg(help="второй компонент исходной сборки")] = "",
+    revision: Annotated[str, Arg(help="revision первой страницы")] = "",
+    offset: Annotated[int, Arg(help="индекс первой грани")] = 0,
+    limit: Annotated[int, Arg(help="число граней, 1–50")] = 20,
+) -> dict[str, Any]:
+    from engenio.io.step import face_page
+
+    def run():
+        if offset < 0 or not 1 <= limit <= 50:
+            raise ValueError("Укажите offset от нуля и limit от 1 до 50.")
+        _, version, body, other = _inspection(project, model, peer, revision, offset != 0)
+        page = face_page(body, other, offset, limit)
+        return dict(page, model=model, peer=peer, revision=version, scope="step_source_positions",
+                    report=f"Граней {page['face_count']}. Индексы с нуля. Длины в мм, площади в мм². "
+                           "Для параметров граней используйте --json.")
+
+    return _guard(run)
+
+
+@op("step_measure_pair", cli_name="step-measure-pair", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Измерить пару тел или граней STEP",
+    summary="Без индексов измеряет два тела исходной STEP-сборки без порога поиска. "
+            "Для двух граней передайте first, second и revision из step_face_summary "
+            "с тем же порядком тел. Расстояние между гранями не определяет пересечение тел.")
+async def step_measure_pair(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    peer: Annotated[str, Arg(help="второй компонент исходной сборки")] = "",
+    first: Annotated[int, Arg(help="индекс первой грани")] = -1,
+    second: Annotated[int, Arg(help="индекс второй грани")] = -1,
+    revision: Annotated[str, Arg(help="обязательно для измерения граней")] = "",
+) -> dict[str, Any]:
+    from engenio.io.step import _body_relation, inspect_body
+
+    def run():
+        faces = first != -1 or second != -1
+        _, version, body, other = _inspection(project, model, peer, revision, faces)
+        info = dict(model=model, peer=peer, revision=version, scope="step_source_positions")
+        if faces:
+            data = inspect_body(body, first, second, other)
+            return dict(info, first=first, second=second, measurement=data,
+                        units=dict(distance="мм", points="мм", axis_offset="мм", angle="°"),
+                        report=f"Расстояние между гранями {data['distance']:.9g} мм. Подробности в --json.")
+        if other is None:
+            raise ValueError("Для сравнения тел передайте peer. Для граней нужны два индекса и revision.")
+        relation = _body_relation(body, other)
+        label, unit = {"overlap": ("Пересечение", "мм³"), "gap": ("Зазор", "мм"),
+                       "contact": ("Касание", "мм")}[relation["kind"]]
+        return dict(info, relation=dict(relation, unit=unit), points_unit="мм",
+                    report=f"{label} {relation['value']:.9g} {unit} в исходном STEP.")
+
+    return _guard(run)
+
+
 @op("step_inspect", cli=False, mcp=False, group="чужие модели",
     isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Измерить грани STEP",
@@ -692,69 +910,324 @@ async def step_inspect(
     revision: Annotated[str, Arg(help="версия тела при выборе граней")] = "",
     peer: Annotated[str, Arg(help="вторая деталь той же сборки STEP")] = "",
 ) -> dict[str, Any]:
-    import hashlib
     import json
     from engenio.build.cache import BuildCache
-    from engenio.build.imported import NAME_RE, imported_dir
-    from engenio.io.step import _components, inspect_body
+    from engenio.io.step import inspect_body
 
     def run():
-        root = project_root_only(project)
-        if not NAME_RE.fullmatch(model):
-            raise ValueError("Недопустимое имя модели.")
-        base = imported_dir(root)
-        folder = base / model
-        meta_path = (folder / "meta.json").resolve()
-        if not meta_path.is_relative_to(root):
-            raise ValueError("Описание модели вне проекта.")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if not meta.get("step"):
-            raise ValueError("Выберите модель STEP.")
-        digest = meta.get("file_digest", meta["digest"])
-        if not re.fullmatch(r"[a-f0-9]{64}", digest):
-            raise ValueError("Повреждено описание STEP.")
-        if "file_digest" in meta:
-            source = base / "step.sources" / f"{digest}.step"
-            index = meta["object"]["index"]
-        else:
-            source = folder / "source.step"
-            if not source.is_file():
-                source = folder / "source.stp"
-            index = 0
-        source = source.resolve()
-        if not source.is_relative_to(root) or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
-            raise ValueError("Исходник STEP изменён. Повторите импорт.")
-        version = f"{digest}:{index}"
-        other = None
-        if peer:
-            if not NAME_RE.fullmatch(peer):
-                raise ValueError("Недопустимое имя второй модели.")
-            path = (base / peer / "meta.json").resolve()
-            if not path.is_relative_to(root):
-                raise ValueError("Описание модели вне проекта.")
-            sibling = json.loads(path.read_text(encoding="utf-8"))
-            if (not meta.get("assembly_id") or meta["assembly_id"] != sibling.get("assembly_id")
-                    or sibling.get("file_digest") != digest):
-                raise ValueError("Выберите вторую деталь из той же сборки STEP.")
-            other = sibling["object"]["index"]
-            if not isinstance(other, int) or other == index:
-                raise ValueError("Нужны два разных компонента.")
-            version += f":{other}"
         preview = first == second == -1
-        if not preview and revision != version:
-            raise ValueError("Модель изменилась. Откройте измерения заново.")
-        bodies = _components(source)
-        if not 0 <= index < len(bodies):
-            raise ValueError("Компонент не найден в STEP.")
-        if other is not None and not 0 <= other < len(bodies):
-            raise ValueError("Второй компонент не найден в STEP.")
-        data = inspect_body(bodies[index][0], first, second,
-                            bodies[other][0] if other is not None else None)
+        root, version, body, other = _inspection(project, model, peer, revision, not preview)
+        data = inspect_body(body, first, second, other)
         if not preview:
             return data
         with BuildCache(root / ".engenio" / "cache") as cache:
             blob = cache.put_blob(json.dumps(data, allow_nan=False, separators=(",", ":")).encode(),
                                   "json", kind="step-inspect")
         return {"revision": version, "url": f"/obj/{blob}.json"}
+
+    return _guard(run)
+
+
+def _copy_stamp(folder):
+    import hashlib
+
+    names = {"source.step", "meta.json", "result.stl"}
+    if {p.name for p in folder.iterdir()} - {".resize-stamp"} != names:
+        raise ValueError("Состав копии изменился.")
+    stamp = hashlib.sha256()
+    for name in sorted(names):
+        path = folder / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Файлы копии изменились.")
+        stamp.update(hashlib.sha256(path.read_bytes()).digest())
+    receipt = folder / ".resize-stamp"
+    if receipt.is_symlink() or (receipt.exists() and receipt.read_text(encoding="ascii") != stamp.hexdigest()):
+        raise ValueError("Копия изменилась после сохранения.")
+    return stamp.hexdigest()
+
+
+@op("step_resize_hole", cli_name="step-resize-hole", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Изменить диаметр сквозного отверстия",
+    summary="Сначала получите предпросмотр без preview_id. Только после подтверждения "
+            "пользователя повторите с полученным preview_id для сохранения отдельной "
+            "STEP-копии выбранного тела. Исходная модель и сборка сохраняются.")
+async def step_resize_hole(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_holes для отдельного тела")],
+    face_index: Annotated[int, Arg(help="индекс сквозного отверстия из step_holes с нуля")],
+    diameter_mm: Annotated[float, Arg(help="новый диаметр, мм")],
+    preview_id: Annotated[str, Arg(help="для сохранения после подтверждения")] = "",
+    min_wall_mm: Annotated[float, Arg(help="минимум до несмежных поверхностей, мм")] = 0.5,
+) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, min_wall_mm)
+
+
+@op("step_resize_holes", cli_name="step-resize-holes", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Изменить диаметр группы сквозных отверстий",
+    summary="Сначала получите предпросмотр без preview_id. Только после подтверждения "
+            "пользователя повторите с полученным preview_id для сохранения отдельной "
+            "STEP-копии выбранного тела. Исходная модель и сборка сохраняются.")
+async def step_resize_holes(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_holes для отдельного тела")],
+    face_indices: Annotated[list[int], Arg(help="по одному face_index из step_holes для 2–100 сквозных отверстий")],
+    diameter_mm: Annotated[float, Arg(help="новый диаметр, мм")],
+    preview_id: Annotated[str, Arg(help="для сохранения после подтверждения")] = "",
+    min_wall_mm: Annotated[float, Arg(help="минимум до несмежных поверхностей, мм")] = 0.5,
+) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_indices, diameter_mm, preview_id, min_wall_mm, "batch")
+
+
+@op("step_move_holes", cli_name="step-move-holes", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Переместить сквозные отверстия",
+    summary="Общее смещение XYZ в системе STEP поперёк оси каждого отверстия. Сначала получите предпросмотр без preview_id. Только после подтверждения "
+            "пользователя повторите с полученным preview_id для сохранения отдельной "
+            "STEP-копии выбранного тела. Исходная модель и сборка сохраняются.")
+async def step_move_holes(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_holes для отдельного тела")],
+    face_indices: Annotated[list[int], Arg(help="по одному face_index из step_holes для 1–100 сквозных отверстий")],
+    dx_mm: Annotated[float, Arg(help="смещение по X, мм")],
+    dy_mm: Annotated[float, Arg(help="смещение по Y, мм")],
+    dz_mm: Annotated[float, Arg(help="смещение по Z, мм")],
+    preview_id: Annotated[str, Arg(help="для сохранения после подтверждения")] = "",
+    min_wall_mm: Annotated[float, Arg(help="минимум до несмежных поверхностей, мм")] = 0.5,
+) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_indices, 0., preview_id, min_wall_mm,
+                      "move", point=[float(dx_mm), float(dy_mm), float(dz_mm)])
+
+
+@op("step_drill_faces", cli_name="step-drill-faces", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Плоские грани STEP",
+    summary="Грани для сверления. Координаты в системе STEP, мм. Центр площади может лежать вне грани.")
+async def step_drill_faces(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    offset: Annotated[int, Arg(help="первый индекс грани")] = 0,
+    limit: Annotated[int, Arg(help="число плоских граней от 1 до 100")] = 50,
+) -> dict[str, Any]:
+    from engenio.io.step_resize import drill_faces
+    from engenio.io.step_review import review_bodies
+
+    def run():
+        _, _, _, source, digest, index = _step_source(project, model)
+        bodies = review_bodies(source, digest)
+        if type(index) is not int or not 0 <= index < len(bodies):
+            raise ValueError("Компонент не найден.")
+        page = drill_faces(bodies[index], offset, limit)
+        return dict(page, model=model, revision=f"{digest}:{index}",
+                    report=f"Плоских граней на странице — {len(page['items'])}.")
+
+    return _guard(run)
+
+
+@op("step_add_hole", cli_name="step-add-hole", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Добавить отверстие STEP",
+    summary="По нормали внутрь первой стенки. Сначала предпросмотр, после подтверждения "
+            "пользователя повторите с preview_id для сохранения копии.")
+async def step_add_hole(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_drill_faces")],
+    face_index: Annotated[int, Arg(help="индекс плоской грани с нуля")],
+    diameter_mm: Annotated[float, Arg(help="диаметр в мм")],
+    x_mm: Annotated[float, Arg(help="X центра на грани в координатах STEP")],
+    y_mm: Annotated[float, Arg(help="Y центра на грани в координатах STEP")],
+    z_mm: Annotated[float, Arg(help="Z центра на грани в координатах STEP")],
+    depth_mm: Annotated[float, Arg(help="0 — насквозь в первой стенке, больше 0 — глухое с плоским дном")] = 0.,
+    min_wall_mm: Annotated[float, Arg(help="минимум до несмежных поверхностей, мм")] = 0.5,
+    preview_id: Annotated[str, Arg(help="идентификатор подтверждённого предпросмотра")] = "",
+) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, min_wall_mm,
+                      "add", [float(x_mm), float(y_mm), float(z_mm)], float(depth_mm))
+
+
+@op("step_remove_hole", cli_name="step-remove-hole", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Убрать отверстие STEP",
+    summary="Заполнить простое сквозное или глухое отверстие. После подтверждения "
+            "пользователя повторите с preview_id для сохранения копии.")
+async def step_remove_hole(
+    project: Project,
+    model: Annotated[str, Arg(help="имя импортированной модели STEP")],
+    revision: Annotated[str, Arg(help="revision из step_holes")],
+    face_index: Annotated[int, Arg(help="индекс цилиндрической грани из step_holes")],
+    preview_id: Annotated[str, Arg(help="идентификатор подтверждённого предпросмотра")] = "",
+) -> dict[str, Any]:
+    return _edit_hole(project, model, revision, face_index, 0., preview_id, 0., "remove")
+
+
+def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, min_wall_mm,
+               action="resize", point=None, depth_mm=0.):
+    import hashlib
+    import json
+    import tempfile
+    from uuid import uuid4
+
+    from engenio.build.cache import BuildCache
+    from engenio.io.step import inspect_body
+    from engenio.io.step_resize import move_holes, resize_hole, resize_holes
+    from engenio.io.step_review import review_bodies
+
+    def run():
+        root, base, _, source, digest, index = _step_source(project, model)
+        if revision != f"{digest}:{index}" or base.is_symlink():
+            raise ValueError("Источник изменился. Повторите анализ.")
+        bodies = review_bodies(source, digest)
+        if type(index) is not int or not 0 <= index < len(bodies):
+            raise ValueError("Компонент не найден.")
+        with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as temp:
+            output = Path(temp.name)
+        try:
+            if action == "move":
+                body, stats = move_holes(bodies[index], face_index, point, output, min_wall_mm)
+            elif action == "batch":
+                body, stats = resize_holes(bodies[index], face_index, float(diameter_mm), output, min_wall_mm)
+            else:
+                body, stats = resize_hole(bodies[index], face_index, float(diameter_mm), output, min_wall_mm,
+                                          action=action, point=point, depth_mm=depth_mm)
+            data = json.dumps(inspect_body(body), allow_nan=False, separators=(",", ":")).encode()
+            params = [action, model, revision, face_index, float(diameter_mm), float(min_wall_mm), point, depth_mm]
+            token = hashlib.sha256(json.dumps(params).encode() + data).hexdigest()
+            if not preview_id:
+                with BuildCache(root / ".engenio" / "cache") as cache:
+                    blob = cache.put_blob(data, "json", kind="step-inspect")
+                if action == "move":
+                    label = (f"Отверстий — {stats['count']}. Смещение XYZ {point} мм. "
+                             f"Минимальная стенка {stats['wall_mm']:g} мм.")
+                elif action == "batch":
+                    label = f"Отверстий — {stats['count']}, новый Ø{diameter_mm:g} мм. Минимальная стенка {stats['wall_mm']:g} мм."
+                else:
+                    label = {"add": f"Новое отверстие Ø{diameter_mm:g} мм",
+                             "remove": f"Заполнение отверстия Ø{stats['old_mm']:g} мм",
+                             "resize": f"Ø{stats['old_mm']:g} → Ø{diameter_mm:g} мм"}[action]
+                    label += f". Глубина {stats['depth_mm']:g} мм."
+                return dict(stats, preview_id=token, url=f"/obj/{blob}.json",
+                            report=f"Предпросмотр. {label} Для сохранения копии требуется подтверждение.")
+            if token != preview_id:
+                raise ValueError("Предпросмотр не совпадает. Повторите проверку.")
+            name = model[:44] + "_edit_" + uuid4().hex[:12]
+            if (base / name).exists() or (base / name).is_symlink():
+                raise ValueError("Имя копии занято.")
+            meta = dict(source=name + ".step", digest=hashlib.sha256(output.read_bytes()).hexdigest(),
+                        step_resize=dict(original=model, revision=revision, face_index=face_index[0] if action in ("batch", "move") else face_index, **stats))
+            stored = _store_model(root, name, source=output, mesh=None, meta_extra=meta,
+                                  repair_level="none")
+            return dict(stats, copy=name, undo_id=_copy_stamp(stored["folder"]),
+                        path=f"imported/{name}/source.step", report=f"Сохранена STEP-копия {name}.")
+
+        finally:
+            output.unlink(missing_ok=True)
+
+    return _guard(run)
+
+
+@op("step_resize_undo", cli_name="step-resize-undo", group="чужие модели",
+    danger="mutates", isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Отменить сохранение STEP-копии",
+    summary="Убрать неизменённую копию из списка моделей и сохранить её в скрытом каталоге проекта.")
+async def step_resize_undo(
+    project: Project,
+    model: Annotated[str, Arg(help="имя копии из поля copy")],
+    undo_id: Annotated[str, Arg(help="undo_id операции сохранения")],
+) -> dict[str, Any]:
+    from engenio.build.imported import used_by
+
+    def run():
+        root, base, meta, _, _, _ = _step_source(project, model)
+        folder = base / model
+        if (base.is_symlink() or folder.is_symlink() or not meta.get("step_resize")
+                or not re.fullmatch(r".+_edit_[0-9a-f]{12}", model)
+                or _copy_stamp(folder) != undo_id or used_by(root, model)):
+            raise ValueError("Копия изменена или используется в проекте. Отмена невозможна.")
+        target = base / (".undo-" + model)
+        if target.exists() or target.is_symlink():
+            raise ValueError("Архив копии уже существует.")
+        receipt = folder / ".resize-stamp"
+        if not receipt.exists():
+            receipt.write_text(undo_id, encoding="ascii")
+        folder.rename(target)
+        return dict(path=str(target.relative_to(root)), report="Копия убрана из списка моделей.")
+
+    return _guard(run)
+
+
+def _resize_record(folder, model):
+    import json
+    from engenio.build.imported import NAME_RE
+
+    if (not NAME_RE.fullmatch(model) or not re.fullmatch(r".+_edit_[0-9a-f]{12}", model)
+            or folder.is_symlink() or not (folder / ".resize-stamp").is_file()):
+        raise ValueError("Неизвестная операция STEP.")
+    stamp = _copy_stamp(folder)
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    edit = meta["step_resize"]
+    if meta["name"] != model:
+        raise ValueError("Имя копии изменилось.")
+    if edit.get("action") == "move":
+        return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+                    action="move", members=edit["members"], offset_mm=edit["offset_mm"])
+    if edit.get("action") == "batch":
+        return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+                    action="batch", members=edit["members"], new_mm=edit["new_mm"])
+    return dict(model=model, undo_id=stamp, original=edit["original"], time=meta["imported"],
+                action=edit.get("action", "resize"), depth_mm=edit["depth_mm"],
+                old_mm=edit["old_mm"], new_mm=edit["new_mm"], face_index=edit["face_index"])
+
+
+@op("step_resize_history", cli_name="step-resize-history", group="чужие модели",
+    isolate=True, title="История правок STEP",
+    summary="Сохранённые и отменённые правки отверстий в проекте.")
+async def step_resize_history(project: Project) -> dict[str, Any]:
+    from engenio.build.imported import imported_dir
+
+    def run():
+        base = imported_dir(project_root_only(project))
+        if base.is_symlink():
+            raise ValueError("Недопустимый каталог моделей.")
+        items = []
+        unavailable = []
+        for folder in base.glob("*_edit_*"):
+            model = folder.name.removeprefix(".undo-")
+            if folder.is_symlink() or not (folder / ".resize-stamp").is_file():
+                continue
+            try:
+                items.append(dict(_resize_record(folder, model), undone=folder.name != model))
+            except (ValueError, KeyError, TypeError, OSError):
+                unavailable.append(model)
+        items.sort(key=lambda row: row["time"], reverse=True)
+        return dict(items=items, unavailable=unavailable, report=f"Правок STEP в истории — {len(items)}.")
+
+    return _guard(run)
+
+
+@op("step_resize_redo", cli_name="step-resize-redo", group="чужие модели",
+    danger="mutates", isolate=True, title="Вернуть STEP-копию",
+    summary="Восстановить сохранённую версию STEP без перезаписи других моделей.")
+async def step_resize_redo(
+    project: Project,
+    model: Annotated[str, Arg(help="имя отменённой копии")],
+    undo_id: Annotated[str, Arg(help="идентификатор из step_resize_history")],
+) -> dict[str, Any]:
+    from engenio.build.imported import imported_dir
+
+    def run():
+        base = imported_dir(project_root_only(project))
+        folder = base / (".undo-" + model)
+        target = base / model
+        if base.is_symlink() or _resize_record(folder, model)["undo_id"] != undo_id:
+            raise ValueError("Архив копии изменён.")
+        if target.exists() or target.is_symlink():
+            raise ValueError("Имя копии уже занято.")
+        folder.rename(target)
+        return dict(copy=model, undo_id=undo_id, report=f"Копия {model} восстановлена.")
 
     return _guard(run)

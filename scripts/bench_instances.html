@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><title>Engenio · Замер отрисовки</title>
+<body><pre id="result">Проверяю WebGL…</pre>
+<script type="module">
+import * as THREE from "three";
+import { PartInstances } from "../apps/ui/src/viewport/instances.ts";
+
+const output = document.getElementById("result");
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setSize(640, 480);
+document.body.appendChild(renderer.domElement);
+const gl = renderer.getContext();
+const camera = new THREE.OrthographicCamera(-32, 32, 24, -24, 1, 150);
+camera.position.z = 100;
+const pixel = new Uint8Array(4);
+const samples = [];
+const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
+async function run(count, grouped) {
+  const scene = new THREE.Scene(), parts = new THREE.Group();
+  scene.add(parts, new THREE.HemisphereLight(0xffffff, 0x999999, 2));
+  const instances = new PartInstances();
+  const meshes = [];
+  for (let i = 0; i < count; i++) {
+    const geometry = new THREE.CylinderGeometry(0.5, 0.5, 1, 32);
+    geometry.deleteAttribute("normal").deleteAttribute("uv");
+    geometry.clearGroups();
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ flatShading: true }));
+    const root = new THREE.Group();
+    root.position.set((i % 40) * 1.5 - 29.25, Math.floor(i / 40) * 1.5 - 18, 0);
+    root.add(mesh);
+    parts.add(root);
+    meshes.push(mesh);
+  }
+  if (grouped) instances.rebuild(parts);
+  const draw = () => renderer.render(scene, camera);
+  const frame = i => {
+    parts.rotation.z = Math.sin(i / 12) * 0.05;
+    instances.render(scene, parts, draw);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  };
+  for (let i = 0; i < 5; i++) frame(i);
+  const pixels = new Uint8Array(640 * 480 * 4);
+  gl.readPixels(0, 0, 640, 480, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  let hash = 0;
+  for (const byte of pixels) hash = (Math.imul(hash, 31) + byte) | 0;
+  await tick();
+  const start = performance.now();
+  for (let i = 0; i < 30; i++) frame(i);
+  const elapsed = performance.now() - start;
+  const g = meshes[0].geometry;
+  const bytes = g.index.array.byteLength + g.attributes.position.array.byteLength;
+  samples.push({ count, grouped, calls: renderer.info.render.calls,
+    triangles: renderer.info.render.triangles, geometries: renderer.info.memory.geometries,
+    bufferBytes: grouped ? bytes + 64 * count : bytes * count,
+    fps: +(30000 / elapsed).toFixed(1), hash });
+  instances.clear();
+  for (const mesh of meshes) { mesh.geometry.dispose(); mesh.material.dispose(); }
+  output.textContent = JSON.stringify(samples, null, 2);
+}
+for (const n of [100, 1000]) {
+  await run(n, false);
+  await run(n, true);
+}
+renderer.dispose();
+output.dataset.done = "true";
+</script></body></html>

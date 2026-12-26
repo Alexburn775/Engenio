@@ -20,7 +20,7 @@ export interface StepData {
 
 export type Point3 = [number, number, number];
 
-export function mountStep(canvas: HTMLCanvasElement, data: StepData, pick: (id: number) => void) {
+export function mountStep(canvas: HTMLCanvasElement, data: StepData, pick: (id: number, point: Point3) => void) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   const scene = new THREE.Scene();
@@ -73,10 +73,11 @@ export function mountStep(canvas: HTMLCanvasElement, data: StepData, pick: (id: 
   controls.addEventListener("change", draw);
   let hover = -1;
   let selected: number[] = [];
+  let group = new Set<number>();
   function paint(id: number) {
     if (id < 0) return;
     const start = id ? data.faces[id - 1].end : 0;
-    const color = new THREE.Color(selected[0] === id ? 0x47baff : selected[1] === id ? 0xffac42
+    const color = new THREE.Color(selected[0] === id || group.has(id) ? 0x47baff : selected[1] === id ? 0xffac42
       : hover === id ? 0x78efdc : data.faces[id].owner ? 0xb9a892 : 0x99acbf);
     for (let i = start * 3; i < data.faces[id].end * 3; i++) colors.setXYZ(i, color.r, color.g, color.b);
     colors.needsUpdate = true;
@@ -85,12 +86,15 @@ export function mountStep(canvas: HTMLCanvasElement, data: StepData, pick: (id: 
   resize();
   reset();
   const ray = new THREE.Raycaster();
+  const point = new THREE.Vector3();
   function hit(e: PointerEvent) {
     const rect = canvas.getBoundingClientRect();
     ray.setFromCamera(new THREE.Vector2((e.clientX - rect.left) * 2 / rect.width - 1,
       1 - (e.clientY - rect.top) * 2 / rect.height), camera);
-    const tri = ray.intersectObject(mesh, false)[0]?.faceIndex;
+    const contact = ray.intersectObject(mesh, false)[0];
+    const tri = contact?.faceIndex;
     if (tri == null) return -1;
+    point.copy(contact.point).add(centre);
     // Границы диапазонов треугольников возрастают в порядке граней.
     let low = 0, high = data.faces.length;
     while (low < high) {
@@ -115,16 +119,17 @@ export function mountStep(canvas: HTMLCanvasElement, data: StepData, pick: (id: 
   canvas.onpointerup = (e) => {
     if (down && down.pointerId === e.pointerId && Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) < 4) {
       const id = hit(e);
-      if (id >= 0) pick(id);
+      if (id >= 0) pick(id, point.toArray());
     }
     down = undefined;
   };
   return {
     reset,
-    update(ids: number[], points?: Point3[]) {
-      const old = selected;
+    update(ids: number[], points?: Point3[], faces: number[] = []) {
+      const old = [...selected, ...group];
+      group = new Set(faces);
       selected = ids;
-      [...old, ...ids].forEach(paint);
+      [...old, ...ids, ...faces].forEach(paint);
       line.visible = !!points;
       if (points) {
         line.geometry.setFromPoints(points.map((p) => new THREE.Vector3(...p).sub(centre)));
