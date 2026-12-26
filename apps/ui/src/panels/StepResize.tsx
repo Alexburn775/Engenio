@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { StepCompare } from "./StepCompare";
 import { useDoc } from "../store/doc";
 import { endpoint } from "../transport/endpoint";
 import { runOp } from "../transport/client";
@@ -7,6 +8,8 @@ import { mountStep, type StepData } from "../viewport/stepView";
 interface Preview {
   url: string;
   preview_id: string;
+  candidate_id?: string;
+  comparison_error?: string;
   new_mm: number;
   depth_mm?: number;
   result_faces?: number[];
@@ -190,6 +193,9 @@ export function StepResize({ project, model, revision, face, diameter, batch, po
           {preview.wall_mm != null && <span>До ближайшей несмежной грани {preview.wall_mm.toLocaleString("ru-RU", { maximumSignificantDigits: 6 })} мм</span>}
           Изменение объёма {preview.volume_change_mm3.toLocaleString("ru-RU")} мм³
         </section>}
+        {preview?.comparison_error && <div role="alert">{preview.comparison_error}</div>}
+        {preview?.candidate_id && !saved && <StepCompare key={preview.candidate_id}
+          project={project} model={model} candidate={preview.candidate_id} busy={busy} setBusy={setBusy} />}
         <p>Сохраняется отдельная деталь в «Моделях». Исходная сборка и объекты на столе останутся без изменений.</p>
         {saved && <div style={{ overflowWrap: "anywhere" }}>Копия сохранена в {saved.path}</div>}
         {error && <div role="alert" className="alert">{error}</div>}

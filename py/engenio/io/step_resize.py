@@ -247,10 +247,22 @@ def _export(body, changed, output, delta, difference, *, abs_tol=None):
 
     if count(changed, TopAbs_SOLID) != 1:
         raise ValueError("Изменение разделяет деталь.")
-    writer = STEPControl_Writer()
-    if (writer.Transfer(changed, STEPControl_AsIs) != IFSelect_RetDone
-            or writer.Write(str(output)) != IFSelect_RetDone):
-        raise ValueError("Не удалось записать STEP.")
+    # Служебная статистика STEPControl в stdout нарушает JSON CLI и протокол MCP.
+    from OCP.Message import Message, Message_Gravity, Message_PrinterOStream
+
+    levels = [(printer, printer.GetTraceLevel()) for printer in Message.DefaultMessenger_s().Printers()
+              if isinstance(printer, Message_PrinterOStream)
+              and printer.GetTraceLevel() in (Message_Gravity.Message_Trace, Message_Gravity.Message_Info)]
+    try:
+        for printer, _ in levels:
+            printer.SetTraceLevel(Message_Gravity.Message_Warning)
+        writer = STEPControl_Writer()
+        if (writer.Transfer(changed, STEPControl_AsIs) != IFSelect_RetDone
+                or writer.Write(str(output)) != IFSelect_RetDone):
+            raise ValueError("Не удалось записать STEP.")
+    finally:
+        for printer, level in levels:
+            printer.SetTraceLevel(level)
     parts = _components(output)
     if len(parts) != 1:
         raise ValueError("Ожидалось одно тело STEP.")
