@@ -138,8 +138,16 @@ def _store_model(root: Path, chosen: str, *, source: Path | None, mesh, meta_ext
         staging.rename(folder)
         if retired is not None:
             shutil.rmtree(retired, ignore_errors=True)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+    except BaseException:
+        if "step_resize" in meta_extra and not staging.is_symlink() and staging.is_dir():
+            # В изолированном процессе rmtree с dir_fd передаёт защите записи
+            # относительные имена. Удаляем по полному пути только файлы копии.
+            for filename in ("source.step", "result.stl", "meta.json", ".resize-stamp"):
+                (staging / filename).unlink(missing_ok=True)
+            staging.rmdir()
+        else:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     return {"folder": folder, "steps": steps, "before": before, "after": after,
             "mesh": result_mesh, "step": step}
 

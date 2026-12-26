@@ -82,6 +82,7 @@ def _offset(body, face, peer):
         return None
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.GeomAbs import GeomAbs_Cylinder
+    from OCP.Precision import Precision
     from OCP.TopAbs import TopAbs_FACE
     from OCP.TopoDS import TopoDS
     from engenio.io.step_holes import _faces, inner_cylinder
@@ -97,9 +98,18 @@ def _offset(body, face, peer):
         cylinder = surface.Cylinder()
         if inner_cylinder(other, cylinder):
             continue
-        if outer is not None:
+        if outer is None:
+            outer = cylinder
+            continue
+        # STEP может делить одну поверхность вала на несколько граней.
+        # У ступенчатого вала или разных осей выбор сопряжения неоднозначен.
+        tol = Precision.Confusion_s()
+        reference, current = outer.Axis(), cylinder.Axis()
+        if reference.Direction().Dot(current.Direction()) < 0:
+            current.Reverse()
+        if (abs(outer.Radius() - cylinder.Radius()) > tol
+                or not reference.IsCoaxial(current, Precision.Angular_s(), tol)):
             return None
-        outer = cylinder
     axis = hole["axis"]
     if outer is None or np.linalg.norm(np.cross(axis, outer.Axis().Direction().Coord())) > 1e-10:
         return None
