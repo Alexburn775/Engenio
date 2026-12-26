@@ -260,3 +260,182 @@ class StepReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.project(Path(folder))
             asyncio.run(run(folder))
+
+
+@unittest.skipUnless(importlib.util.find_spec("OCP"), "Нужен OpenCASCADE")
+class StepCandidateTests(unittest.TestCase):
+    project = StepReviewTests.project
+
+    def setUp(self):
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+        from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+        def pin(x, r=3.):
+            axis = gp_Ax2(gp_Pnt(x, 10, -1), gp_Dir(0, 0, 1))
+            return BRepPrimAPI_MakeCylinder(axis, r, 12).Shape()
+
+        self.pin = pin
+        self.plate = BRepAlgoAPI_Cut(BRepPrimAPI_MakeBox(30, 30, 10).Shape(), pin(10)).Shape()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.folder = str(self.root)
+
+    def prepare(self, *others):
+        from engenio.tools.ops_models import step_holes
+        self.bodies = [self.plate, *others]
+        self.names = dict(enumerate(("plate", "shaft", "neighbor", "other")[:len(self.bodies)]))
+        self.source, self.digest = self.project(self.root)
+        result = asyncio.run(step_holes(self.folder, "plate"))
+        self.edit = (self.folder, "plate", result["revision"], result["items"][0]["face_index"])
+
+    def variant(self, diameter=6.7, shift=None):
+        from engenio.tools.ops_models import step_resize_hole, step_move_holes
+        if shift is None:
+            result = asyncio.run(step_resize_hole(*self.edit, diameter))
+        else:
+            result = asyncio.run(step_move_holes(*self.edit[:3], [self.edit[3]], shift, 0., 0.))
+        self.assertIn("candidate_id", result)
+        self.candidate = result["candidate_id"]
+
+    def compare(self, **kw):
+        from engenio.tools.ops_models import step_compare_candidate
+        args = dict(project=self.folder, model="plate", peer="shaft", candidate_id=self.candidate,
+                    min_clearance_mm=.1)
+        return asyncio.run(step_compare_candidate(**{**args, **kw}))
+
+    def test_control_plate_shaft_and_unfiltered_gap(self):
+        self.prepare(self.pin(10.25))
+        self.variant(shift=.25)
+        moved = self.compare()
+        self.assertEqual(moved["assessment"], "outside", moved)
+        self.assertAlmostEqual(moved["target"]["before"]["value"], 14.99565859124, places=5)
+        self.assertEqual(moved["target"]["after"]["kind"], "contact")
+        self.assertAlmostEqual(moved["axis_offset_mm"], 0.)
+        self.variant()
+        edge = self.compare()
+        self.assertEqual(edge["assessment"], "boundary")
+        self.assertAlmostEqual(edge["axis_offset_mm"], .25)
+        self.assertAlmostEqual(edge["target"]["after"]["value"], .1)
+        self.assertEqual(self.compare(min_clearance_mm=.2)["assessment"], "outside")
+        self.variant(8.)
+        wide = self.compare()
+        self.assertEqual(wide["assessment"], "within_limits")
+        self.assertAlmostEqual(wide["target"]["after"]["value"], .75)
+        self.assertEqual(self.compare(max_axis_offset_mm=.1)["assessment"], "outside")
+        self.assertEqual(self.compare(min_clearance_mm=None)["assessment"], "review")
+        self.assertFalse(wide["saved"] or wide["can_confirm"])
+        self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.digest)
+        self.assertEqual({p.name for p in (self.root / "imported").iterdir()},
+                         {"step.sources", "plate", "shaft"})
+
+    def test_new_conflict_and_rotated_instance_match_full_scan(self):
+        from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+        from OCP.TopLoc import TopLoc_Location
+        from engenio.io.step_resize import move_holes
+
+        transform = gp_Trsf()
+        transform.SetRotation(gp_Ax1(gp_Pnt(), gp_Dir(0, 0, 1)), 1.57079632679)
+        transform.SetTranslationPart(gp_Vec(80, 0, 0))
+        other = self.plate.Moved(TopLoc_Location(transform))
+        self.prepare(self.pin(11.5, 2.6), self.pin(7.6, .35), other)
+        self.variant(shift=1.5)
+        result = self.compare(limit=1)
+        self.assertEqual(result["target"]["change"], "resolved")
+        self.assertAlmostEqual(result["target"]["after"]["value"], .4)
+        self.assertEqual(result["neighbors"][0]["peer"], "neighbor")
+        self.assertEqual(result["neighbors"][0]["change"], "new")
+        self.assertEqual(result["assessment"], "conflict")
+        self.assertEqual(result["counts"]["new"], 1)
+        self.assertTrue(result["complete"])
+        args = dict(comparison_id=result["comparison_id"], offset=result["next_offset"])
+        with patch("engenio.io.step_candidate.build_variant", side_effect=AssertionError):
+            last = self.compare(**args)
+            self.assertIsNone(last["next_offset"])
+            self.assertEqual(last["neighbors"][0]["peer"], "other")
+            self.assertIn("error", self.compare(**args, min_clearance_mm=.2))
+        bodies = review.review_bodies(self.source, self.digest)
+        changed, _ = move_holes(bodies[0], [self.edit[3]], [1.5, 0., 0.], self.root / "ref.step")
+        for stage, plate in (("before", bodies[0]), ("after", changed)):
+            full = review.check_assembly([plate, *bodies[1:]], self.names, 200.)
+            for row in [result["target"], *result["neighbors"], *last["neighbors"]]:
+                ref = next(p for p in full["pairs"] if {p["model"], p["peer"]} == {"plate", row["peer"]})
+                self.assertEqual(row[stage]["kind"], ref["kind"])
+                self.assertAlmostEqual(row[stage]["value"], ref["value"], places=5)
+        self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.digest)
+
+    def test_bad_pair_stale_version_and_error(self):
+        self.prepare(self.pin(10.25), self.pin(55.))
+        self.variant()
+        for args in (dict(peer="plate"), dict(peer="unknown"), dict(model="neighbor"),
+                     dict(candidate_id="bad"), dict(offset=1), dict(min_clearance_mm=-1.)):
+            self.assertIn("error", self.compare(**args))
+        with patch("engenio.io.step_candidate._body_relation", side_effect=ValueError):
+            failed = self.compare()
+            self.assertEqual(failed["assessment"], "incomplete")
+            self.assertFalse(failed["complete"])
+            self.assertEqual(failed["counts"]["error"], 2)
+        (self.root / "imported/neighbor").rename(self.root / "imported/other")
+        self.assertIn("error", self.compare())
+        self.source.write_bytes(b"changed")
+        self.assertIn("error", self.compare())
+
+    def test_fill_drill_and_batch_with_ambiguous_axes(self):
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+        from engenio.tools.ops_models import (
+            step_add_hole, step_drill_faces, step_holes, step_remove_hole, step_resize_holes,
+        )
+        self.plate = BRepAlgoAPI_Cut(self.plate, self.pin(21.)).Shape()
+        self.prepare(self.pin(10.25))
+        args = self.edit[:3]
+        holes = asyncio.run(step_holes(self.folder, "plate"))["items"]
+        faces = [row["face_index"] for row in holes]
+        batch = asyncio.run(step_resize_holes(*args, faces, 8.))
+        self.candidate = batch["candidate_id"]
+        result = self.compare(max_axis_offset_mm=.3)
+        self.assertEqual(result["assessment"], "axis_unknown")
+        self.assertIsNone(result["axis_offset_mm"])
+        self.assertAlmostEqual(result["target"]["after"]["value"], .75)
+        hole = next(row for row in holes if abs(row["axis_start_mm"][0] - 10.) < .01)
+        filled = asyncio.run(step_remove_hole(*args, hole["face_index"]))
+        self.candidate = filled["candidate_id"]
+        self.assertEqual(self.compare()["counts"]["remaining"], 1)
+        planes = asyncio.run(step_drill_faces(self.folder, "plate"))["items"]
+        top = next(f["face_index"] for f in planes if f["outward"][2] > .99)
+        added = asyncio.run(step_add_hole(*args, top, 2., 15., 22., 10.))
+        self.candidate = added["candidate_id"]
+        self.assertEqual(self.compare()["assessment"], "conflict")
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "Нужен клиент MCP")
+    def test_candidate_stdio_and_cli_json(self):
+        import os
+        import subprocess
+        import sys
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        self.prepare(self.pin(10.25))
+
+        async def run():
+            env = {k: os.environ[k] for k in ("TMPDIR", "PYTHONPATH") if k in os.environ}
+            params = StdioServerParameters(command=sys.executable,
+                                           args=["-m", "engenio.mcp.server"], env=env)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    args = dict(project=self.folder, model="plate")
+                    preview = await session.call_tool("step_resize_hole", dict(
+                        args, revision=self.edit[2], face_index=self.edit[3], diameter_mm=6.7))
+                    candidate = json.loads(preview.content[0].text)["candidate_id"]
+                    response = await session.call_tool("step_compare_candidate", dict(
+                        args, peer="shaft", candidate_id=candidate, min_clearance_mm=.1))
+                    data = json.loads(response.content[0].text)
+                    self.assertEqual(data["assessment"], "boundary", data)
+                    return candidate, data["target"]
+
+        candidate, target = asyncio.run(run())
+        output = subprocess.check_output([sys.executable, "-m", "engenio.cli", "step-compare-candidate",
+                                         self.folder, "plate", "shaft", candidate,
+                                         "--min-clearance-mm", "0.1", "--json"])
+        self.assertEqual(json.loads(output)["target"], target)

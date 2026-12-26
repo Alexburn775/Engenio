@@ -717,6 +717,33 @@ def _step_source(project, model):
     return root, base, meta, source, digest, index
 
 
+def _assembly_names(root, base, meta, digest):
+    import json
+    from engenio.build.imported import NAME_RE, imported_names
+
+    assembly = meta.get("assembly_id")
+    if not assembly or "file_digest" not in meta:
+        raise ValueError("Выберите сборку STEP.")
+    names = {}
+    for name in imported_names(root):
+        path = (base / name / "meta.json").resolve()
+        if not path.is_relative_to(root) or not NAME_RE.fullmatch(name):
+            continue
+        try:
+            sibling = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            # Отсутствие нужного индекса обнаружит check_assembly.
+            continue
+        if not isinstance(sibling, dict) or sibling.get("assembly_id") != assembly:
+            continue
+        index = sibling["object"]["index"]
+        if (sibling.get("file_digest") != digest or type(index) is not int
+                or index in names or not sibling.get("step")):
+            raise ValueError("Несогласованные данные сборки. Повторите импорт STEP.")
+        names[index] = name
+    return assembly, names
+
+
 @op("step_assembly_check", cli_name="step-assembly-check", group="чужие модели",
     isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
     title="Проверить сборку STEP",
@@ -734,32 +761,11 @@ async def step_assembly_check(
     kind: Annotated[Literal["all", "overlap", "contact", "gap", "within", "error"],
                     Arg(help="категория пар")] = "all",
 ) -> dict[str, Any]:
-    import json
-    from engenio.build.imported import NAME_RE, imported_names
     from engenio.io.step_report import assembly_page
 
     def run():
         root, base, meta, source, digest, _ = _step_source(project, model)
-        assembly = meta.get("assembly_id")
-        if not assembly or "file_digest" not in meta:
-            raise ValueError("Выберите сборку STEP.")
-        names = {}
-        for name in imported_names(root):
-            path = (base / name / "meta.json").resolve()
-            if not path.is_relative_to(root) or not NAME_RE.fullmatch(name):
-                continue
-            try:
-                sibling = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                # Отсутствие нужного индекса обнаружит check_assembly.
-                continue
-            if not isinstance(sibling, dict) or sibling.get("assembly_id") != assembly:
-                continue
-            index = sibling["object"]["index"]
-            if (sibling.get("file_digest") != digest or type(index) is not int
-                    or index in names or not sibling.get("step")):
-                raise ValueError("Несогласованные данные сборки. Повторите импорт STEP.")
-            names[index] = name
+        assembly, names = _assembly_names(root, base, meta, digest)
         return assembly_page(root, source, digest, assembly, names, clearance, tolerance_mm3,
                              report_id, offset, limit, kind)
 
@@ -1065,20 +1071,49 @@ async def step_remove_hole(
     return _edit_hole(project, model, revision, face_index, 0., preview_id, 0., "remove")
 
 
+@op("step_compare_candidate", cli_name="step-compare-candidate", group="чужие модели",
+    isolate=True, memory_headroom_mb=FOREIGN_MESH_HEADROOM_MB,
+    title="Сравнить вариант STEP в сборке",
+    summary="Только расчёт. Возьмите candidate_id из предпросмотра отверстий. Измеряет выбранную "
+            "пару и все пары изменяемого экземпляра в исходных положениях STEP. Пределы в мм "
+            "относятся к выбранной паре. Для следующих страниц передавайте comparison_id и "
+            "offset=next_offset с теми же условиями. Оценка не означает согласие на запись.")
+async def step_compare_candidate(
+    project: Project,
+    model: Annotated[str, Arg(help="изменяемый компонент")],
+    peer: Annotated[str, Arg(help="целевая деталь этой сборки")],
+    candidate_id: Annotated[str, Arg(help="идентификатор варианта из предпросмотра")],
+    min_clearance_mm: Annotated[float | None, Arg(help="требуемый минимальный зазор, мм")] = None,
+    max_axis_offset_mm: Annotated[float | None, Arg(help="максимальное смещение осей, мм")] = None,
+    comparison_id: Annotated[str, Arg(help="отчёт для продолжения")] = "",
+    offset: Annotated[int, Arg(help="пропустить соседей")] = 0,
+    limit: Annotated[int, Arg(help="соседей на странице, 1–50")] = 20,
+) -> dict[str, Any]:
+    from engenio.build.cache import BuildCache
+    from engenio.io.step_candidate import compare_page
+
+    def run():
+        root, base, meta, source, digest, index = _step_source(project, model)
+        assembly, names = _assembly_names(root, base, meta, digest)
+        with BuildCache(root / ".engenio" / "cache") as cache:
+            return compare_page(cache, root, assembly, names, source, digest, index, model, peer,
+                                candidate_id, min_clearance_mm, max_axis_offset_mm, comparison_id, offset, limit)
+
+    return _guard(run)
+
+
 def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, min_wall_mm,
                action="resize", point=None, depth_mm=0.):
     import hashlib
-    import json
     import tempfile
     from uuid import uuid4
 
     from engenio.build.cache import BuildCache
-    from engenio.io.step import inspect_body
-    from engenio.io.step_resize import move_holes, resize_hole, resize_holes
+    from engenio.io.step_candidate import build_variant, remember
     from engenio.io.step_review import review_bodies
 
     def run():
-        root, base, _, source, digest, index = _step_source(project, model)
+        root, base, meta, source, digest, index = _step_source(project, model)
         if revision != f"{digest}:{index}" or base.is_symlink():
             raise ValueError("Источник изменился. Повторите анализ.")
         bodies = review_bodies(source, digest)
@@ -1087,19 +1122,18 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
         with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as temp:
             output = Path(temp.name)
         try:
-            if action == "move":
-                body, stats = move_holes(bodies[index], face_index, point, output, min_wall_mm)
-            elif action == "batch":
-                body, stats = resize_holes(bodies[index], face_index, float(diameter_mm), output, min_wall_mm)
-            else:
-                body, stats = resize_hole(bodies[index], face_index, float(diameter_mm), output, min_wall_mm,
-                                          action=action, point=point, depth_mm=depth_mm)
-            data = json.dumps(inspect_body(body), allow_nan=False, separators=(",", ":")).encode()
             params = [action, model, revision, face_index, float(diameter_mm), float(min_wall_mm), point, depth_mm]
-            token = hashlib.sha256(json.dumps(params).encode() + data).hexdigest()
+            _, stats, data, token = build_variant(bodies[index], params, output)
             if not preview_id:
+                extra = {}
                 with BuildCache(root / ".engenio" / "cache") as cache:
                     blob = cache.put_blob(data, "json", kind="step-inspect")
+                    if meta.get("assembly_id") and len(bodies) > 1:
+                        assembly, names = _assembly_names(root, base, meta, digest)
+                        if set(names) == set(range(len(bodies))):
+                            extra["candidate_id"] = remember(cache, root, assembly, names, params, token)
+                        else:
+                            extra["comparison_error"] = "Неполная сборка. Сравнение недоступно."
                 if action == "move":
                     label = (f"Отверстий — {stats['count']}. Смещение XYZ {point} мм. "
                              f"Минимальная стенка {stats['wall_mm']:g} мм.")
@@ -1110,7 +1144,7 @@ def _edit_hole(project, model, revision, face_index, diameter_mm, preview_id, mi
                              "remove": f"Заполнение отверстия Ø{stats['old_mm']:g} мм",
                              "resize": f"Ø{stats['old_mm']:g} → Ø{diameter_mm:g} мм"}[action]
                     label += f". Глубина {stats['depth_mm']:g} мм."
-                return dict(stats, preview_id=token, url=f"/obj/{blob}.json",
+                return dict(stats, **extra, preview_id=token, url=f"/obj/{blob}.json",
                             report=f"Предпросмотр. {label} Для сохранения копии требуется подтверждение.")
             if token != preview_id:
                 raise ValueError("Предпросмотр не совпадает. Повторите проверку.")
