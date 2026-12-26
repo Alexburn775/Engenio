@@ -74,6 +74,7 @@ class Param:
     blocking: bool = False
     tags: tuple[str, ...] = ()
     conflicts: tuple[Conflict, ...] = ()
+    edit_range: tuple[float, float] | None = None  # пределы выбора, не неопределённость
 
     # ---------------------------------------------------------------- свойства
     @property
@@ -112,6 +113,9 @@ class Param:
                 d[k] = v
         if self.range:
             d["range"] = [round(from_canonical(v, self.unit), 6) for v in self.range]
+        if self.edit_range:
+            d["edit_range"] = [from_canonical(v, self.unit) for v in self.edit_range]
+            d["value"] = self.display  # ползунок и исходное число используют одну точность
         if self.tolerance is not None:
             d["tolerance"] = round(from_canonical(self.tolerance, self.unit), 6)
         if self.blocking:
@@ -129,7 +133,7 @@ class Param:
 _FIELDS = frozenset({
     "value", "unit", "provenance", "expr", "range", "tolerance", "source",
     "instrument", "reason", "ref", "note", "measure_hint", "validate_with",
-    "blocking", "tags", "conflicts",
+    "blocking", "tags", "conflicts", "edit_range",
 })
 
 #: Имена, которые параметру носить нельзя. Функции и константы формул
@@ -196,6 +200,19 @@ def _param_from_dict(name: str, raw: dict) -> Param:
             raise ParamError(f"{name}: верх диапазона {rng[1]} меньше низа {rng[0]}")
         rng = (lo, hi)
 
+    limits = raw.get("edit_range")
+    if limits is not None:
+        if prov != "chosen" or unit_kind(unit) != "length":
+            raise ParamError(f"{name}: edit_range допустим только для выбранного размера (chosen)")
+        if not isinstance(limits, (list, tuple)) or len(limits) != 2:
+            raise ParamError(f"{name}: edit_range должен быть парой [минимум, максимум]")
+        lo, hi = (number(v, "edit_range") for v in limits)
+        if not -LENGTH_MAX_MM <= lo < hi <= LENGTH_MAX_MM:
+            raise ParamError(f"{name}: нужны возрастающие пределы edit_range в пределах ±100 м")
+        if value is None or not lo <= value <= hi:
+            raise ParamError(f"{name}: значение вне edit_range {limits} {unit}")
+        limits = (lo, hi)
+
     tolerance = None if raw.get("tolerance") is None else number(raw["tolerance"], "tolerance")
     if tolerance is not None and tolerance < 0:
         raise ParamError(f"{name}: допуск не бывает отрицательным, получено {raw['tolerance']!r}")
@@ -231,7 +248,7 @@ def _param_from_dict(name: str, raw: dict) -> Param:
 
     p = Param(
         name=name, provenance=prov, value=value, unit=unit,
-        expr=str(expr or ""), range=rng, tolerance=tolerance,
+        expr=str(expr or ""), range=rng, tolerance=tolerance, edit_range=limits,
         source=str(raw.get("source", "")), instrument=str(raw.get("instrument", "")),
         reason=str(raw.get("reason", "")), ref=str(raw.get("ref", "")),
         note=str(raw.get("note", "")), measure_hint=str(raw.get("measure_hint", "")),

@@ -1675,3 +1675,14 @@ kbd {
 @media (max-width: 680px) {
   .cad-work { grid-template-columns: 1fr; grid-template-rows: 52% 48%; }
 }
+
+.dimension-view { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.dimension-view canvas { display: block; cursor: grab; }
+.dimension-view canvas:active { cursor: grabbing; }
+.dimension-view span {
+  position: absolute; top: 14px; left: 14px; padding: 6px 10px;
+  background: #06090ed9; border: 1px solid var(--line-3); border-radius: 6px;
+  color: var(--bright); font: 12px var(--mono); pointer-events: none;
+}
+.dimension-ticks { display: flex; justify-content: space-between; color: var(--dim); }
+.cad-face input[type="range"] { width: 100%; margin: 8px 0 0; accent-color: var(--accent); cursor: ew-resize; }

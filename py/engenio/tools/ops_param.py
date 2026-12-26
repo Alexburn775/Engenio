@@ -61,7 +61,10 @@ async def params_list(
                             f"({d.get('provenance', '?')})".rstrip())
             report = (f"Выбрано параметров: {len(out)} из {len(list(pr.params))}\n"
                       + "\n".join(rows))
-        return {"summary": pr.params.summary(), "params": out, "report": report}
+        result = {"summary": pr.params.summary(), "params": out, "report": report}
+        if any("edit_range" in d for d in out.values()):
+            result["edit_revision"] = _edit_revision(pr.root)
+        return result
 
     return _guard(run)
 
@@ -90,6 +93,10 @@ async def param_set(
       * измеренный меняется только с новым источником — число без того, чем
         его получили, это снова догадка, выданная за замер.
     """
+    return _set_param(project, name, value, source)
+
+
+def _set_param(project: str, name: str, value: float, source: str, *, revision: str = ""):
     from engenio.doc.params import ParamError, ParamRegistry
     from engenio.doc.params_edit import EditError, set_fields, write_atomically
 
@@ -114,7 +121,7 @@ async def param_set(
             return _err(f"{name} — производный: {p.expr}. Меняйте то, из чего он считается")
         if source.strip():
             fields |= {"provenance": "measured", "source": source.strip()}
-            remove = ("blocking", "range", "validate_with")
+            remove = ("blocking", "range", "validate_with", "edit_range")
         elif p.provenance == "measured":
             return _err(f"{name} измерен ({p.source or 'источник не записан'}). Новое "
                         f"значение без источника — это снова догадка; укажите source")
@@ -133,6 +140,8 @@ async def param_set(
         if abs(check.display - float(value)) > 1e-9 * max(1.0, abs(float(value))):
             return _err(f"правка не легла: после записи {name} читается как "
                         f"{check.display:g}, а не {value:g}")
+        if revision and _edit_revision(root) != revision:
+            return _err("Проект изменился перед записью. Откройте размер заново.")
         write_atomically(path, updated)
         became = (f", теперь {check.provenance}" if check.provenance != p.provenance else "")
         return {"name": name, "before": before, "after": check.display, "unit": p.unit,
@@ -186,3 +195,70 @@ def _measure_material(path: Path, text: str, name: str, body: dict, value: float
             "provenance": "measured", "source": check.source,
             "report": f"{name}: каталог {before:g} → замер {check.display:g} {unit} "
                       f"({check.source}); записано в params/base.yaml"}
+
+
+def _edit_revision(root: Path) -> str:
+    import hashlib
+    from engenio.doc.archive import fingerprint
+
+    digest = hashlib.sha256((root / "params" / "base.yaml").read_bytes())
+    digest.update(fingerprint(root).encode())
+    return digest.hexdigest()
+
+
+@op("param_preview", cli=False, mcp=False, isolate=True,
+    title="Предпросмотр размера", summary="Собрать вариант без изменения проекта и основной сцены.")
+async def param_preview(project: Project, name: str, value: float, revision: str,
+                        draft: bool = True) -> dict[str, Any]:
+    def run():
+        import hashlib
+        import json
+        from engenio.doc.project import Project as Document
+        from engenio.doc.units import to_canonical
+        from engenio.io.artifacts import publish_glb
+
+        root = Path(project).resolve()
+        stale = "Проект изменился. Откройте размер заново."
+        if _edit_revision(root) != revision:
+            return _err(stale)
+        pr = Document.open(root)
+        if name not in pr.params or not pr.params[name].edit_range:
+            return _err(f"{name} — для размера не задан edit_range.")
+        param = pr.params[name]
+        lo, hi = param.edit_range
+        size = to_canonical(value, param.unit)
+        if not lo <= size <= hi:
+            return _err(f"{name} — значение вне разрешённого диапазона.")
+        # Обычный путь сборки, включая формулы и положения. Не рассылаем geom.updated.
+        built = pr.build(overrides={name: size}, draft=draft)
+        if not built:
+            return _err("В проекте ещё нет деталей.")
+        for result in built.values():
+            if not result.ok or result.solid is None:
+                return _err(result.line())
+        views = [dict(name=n, **publish_glb(pr.cache, result.solid, name=n, color=pr.parts[n].color))
+                 for n, result in built.items()]
+        if _edit_revision(root) != revision:
+            return _err(stale)
+        answer = dict(name=name, value=value, draft=draft, views=views, revision=revision,
+                      report=f"{name} = {value:g} {param.unit}. Изменения не записаны.")
+        if not draft:
+            key = [revision, name, size, sorted((v["name"], v["digest"]) for v in views)]
+            answer["preview_id"] = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+        return answer
+
+    return _guard(run)
+
+
+@op("param_apply", cli=False, mcp=False, isolate=True, danger="mutates",
+    title="Применить размер", summary="Повторить точную сборку и записать показанный размер.")
+async def param_apply(project: Project, name: str, value: float, revision: str,
+                      preview_id: str) -> dict[str, Any]:
+    if not preview_id:
+        return _err("Сначала дождитесь точного пересчёта.")
+    current = await param_preview(project, name, value, revision, draft=False)
+    if "error" in current:
+        return current
+    if current["preview_id"] != preview_id:
+        return _err("Размер или геометрия изменились. Повторите предпросмотр.")
+    return _set_param(project, name, value, "", revision=revision)

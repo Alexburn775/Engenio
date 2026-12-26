@@ -156,11 +156,13 @@ export interface Param {
   tolerance?: number;
   tags?: string[];
   range?: [number, number];
+  edit_range?: [number, number];
   blocking?: boolean;
   conflicts?: { value: number; source: string; date?: string }[];
 }
 
 export interface ParamList {
+  edit_revision?: string;
   summary: {
     total: number;
     unknowns: string[];
